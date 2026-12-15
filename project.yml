@@ -1,0 +1,54 @@
+name: MusicStudio
+options:
+  deploymentTarget:
+    iOS: "26.0"
+targets:
+  MusicStudio:
+    type: application
+    platform: iOS
+    sources: [Music]
+    info:
+      path: Support/Info.plist
+      properties:
+        UIBackgroundModes: [audio]
+        CFBundleName: SoundOne
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: dev.daming.MusicStudio
+      TARGETED_DEVICE_FAMILY: "1"
+      SWIFT_VERSION: "5.0"
+      GENERATE_INFOPLIST_FILE: YES
+      INFOPLIST_KEY_CFBundleDisplayName: SoundOne
+      MARKETING_VERSION: 0.1.5
+      CURRENT_PROJECT_VERSION: 6
+      INFOPLIST_KEY_UILaunchScreen_Generation: YES
+      INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+  WelcomeTests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: MusicStudio
+    settings:
+      GENERATE_INFOPLIST_FILE: YES
+      PRODUCT_BUNDLE_IDENTIFIER: dev.daming.MusicStudio.WelcomeTests
+      SWIFT_VERSION: "5.0"
+      TEST_TARGET_NAME: MusicStudio
+  ServiceTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [ServiceTests]
+    dependencies:
+      - target: MusicStudio
+    settings:
+      GENERATE_INFOPLIST_FILE: YES
+      PRODUCT_BUNDLE_IDENTIFIER: dev.daming.MusicStudio.ServiceTests
+      SWIFT_VERSION: "5.0"
+schemes:
+  MusicStudio:
+    build:
+      targets:
+        MusicStudio: all
+    test:
+      targets: [ServiceTests, WelcomeTests]

@@ -1,0 +1,351 @@
+import SwiftUI
+
+/// Where a song row sits, for actions that only make sense there.
+struct SongContext: Equatable {
+  /// An own playlist the song can be removed from.
+  var playlistID: Int64? = nil
+}
+
+/// Everything a song offers on long press, shared by every song list in the app.
+private enum SongSheet: Identifiable {
+  case addToList, info, comments, quality, artist(CloudArtist), album(CloudAlbum)
+  var id: String {
+    switch self {
+    case .addToList: "add"
+    case .info: "info"
+    case .comments: "comments"
+    case .quality: "quality"
+    case .artist(let a): "artist-\(a.id)"
+    case .album(let a): "album-\(a.id)"
+    }
+  }
+}
+
+private struct SongActions: ViewModifier {
+  let song: Song
+  var context = SongContext()
+  @Environment(Player.self) private var player
+  @Environment(CloudConnection.self) private var cloud
+  @State private var sheet: SongSheet?
+  @State private var removed = false
+
+  func body(content: Content) -> some View {
+    content
+      .contextMenu {
+        menu
+      } preview: {
+        SongPreview(song: song)
+      }
+      .sheet(item: $sheet) { sheet in
+        NavigationStack {
+          switch sheet {
+          case .addToList: AddToPlaylist(songs: [song])
+          case .info: SongInfo(song: song)
+          case .comments:
+            SongComments(song: song).padding(.horizontal, 16).navigationTitle("评论")
+              .navigationBarTitleDisplayMode(.inline)
+          case .quality: SongQuality(song: song)
+          case .artist(let artist): CloudArtistView(artist: artist)
+          case .album(let album): CloudAlbumView(album: album)
+          }
+        }.presentationDragIndicator(.visible)
+      }
+  }
+
+  @ViewBuilder private var menu: some View {
+    let track = song.remote
+    let liked = player.favorites.contains(song.id)
+    Section {
+      Button(liked ? "取消喜欢" : "喜欢", systemImage: liked ? "heart.slash" : "heart") { player.like(song) }
+      if cloud.account != nil {
+        Button("添加到歌单", systemImage: "text.badge.plus") { sheet = .addToList }
+      }
+    }
+    Section {
+      Button("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward") { player.playNext(song) }
+      Button("添加到队列末尾", systemImage: "text.line.last.and.arrowtriangle.forward") { player.enqueue([song]) }
+      Button("开启相似漫游", systemImage: "dot.radiowaves.left.and.right") { player.roamSimilar(to: song) }
+      DownloadMenuItem(songs: [song])
+      if DownloadCenter.shared.isDownloaded(song), let id = track?.id.rawID {
+        Button("删除下载", systemImage: "trash", role: .destructive) { DownloadCenter.shared.delete([id]) }
+      }
+      if cloud.account != nil {
+        Button("从这首开启心动模式", systemImage: "heart.circle") { player.heartMode(from: song) }
+      }
+    }
+    Section {
+      Button(qualityTitle(track), systemImage: "waveform") { sheet = .quality }
+      Button("查看评论", systemImage: "text.bubble") { sheet = .comments }
+      Button("歌曲信息", systemImage: "info.circle") { sheet = .info }
+    }
+    Section {
+      let people = (track?.artists ?? []).filter { $0.id != nil }
+      if people.count == 1, let first = people.first, let id = first.id {
+        Button("前往艺人", systemImage: "music.microphone") { sheet = .artist(CloudArtist(id: id, name: first.name)) }
+      } else if people.count > 1 {
+        Menu("前往艺人", systemImage: "music.microphone") {
+          ForEach(people, id: \.self) { a in
+            Button(a.name) { if let id = a.id { sheet = .artist(CloudArtist(id: id, name: a.name)) } }
+          }
+        }
+      }
+      if let albumID = track?.albumID {
+        Button("前往专辑", systemImage: "square.stack") {
+          sheet = .album(CloudAlbum(id: albumID, name: track?.album ?? "专辑", picUrl: nil))
+        }
+      }
+      if let raw = track?.id.rawID, let url = URL(string: "https://music.163.com/song?id=\(raw)") {
+        ShareLink(item: url, subject: Text(song.title), message: Text("\(song.title) - \(song.artist)")) {
+          Label("分享歌曲", systemImage: "square.and.arrow.up")
+        }
+      }
+    }
+    if let list = context.playlistID, cloud.owns(list) {
+      Button("从歌单中移除", systemImage: "minus.circle", role: .destructive) {
+        Task {
+          do { try await cloud.removeSongs([song], from: list) } catch {
+            player.problem = "未能从歌单移除：" + StreamDeck.describe(error)
+          }
+          NotificationCenter.default.post(name: .playlistChanged, object: list)
+        }
+      }
+    }
+  }
+
+  private func qualityTitle(_ track: MusicTrack?) -> String {
+    if let level = track?.maxLevel { return "音源与音质 · " + QualityLevel.label(level) }
+    return "音源与音质"
+  }
+}
+
+extension Notification.Name {
+  /// Posted with the playlist ID after its songs change on NetEase.
+  static let playlistChanged = Notification.Name("playlistChanged")
+}
+
+extension View {
+  /// Adds the shared long-press song menu.
+  func songActions(_ song: Song, context: SongContext = SongContext()) -> some View {
+    modifier(SongActions(song: song, context: context))
+  }
+}
+
+/// The card the long-press menu lifts out of the list.
+private struct SongPreview: View {
+  let song: Song
+  var body: some View {
+    let track = song.remote
+    HStack(spacing: 14) {
+      Artwork(id: song.id, radius: 10).frame(width: 72, height: 72)
+      VStack(alignment: .leading, spacing: 4) {
+        Text(song.title).font(.headline).lineLimit(2)
+        Text(song.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+        let detail = [track?.album, track?.released.map { String(Calendar.current.component(.year, from: $0)) }]
+          .compactMap { $0 }.joined(separator: " · ")
+        if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+      }
+      Spacer(minLength: 0)
+    }.padding(14).frame(width: 320)
+  }
+}
+
+/// Small marks after a title: VIP, quality, version, unplayable.
+struct TrackBadges: View {
+  let track: MusicTrack?
+  var body: some View {
+    if let track {
+      HStack(spacing: 3) {
+        if track.unplayable != nil { tag("不可播", .gray) }
+        if track.isVIP { tag("VIP", .pink) }
+        if let level = track.maxLevel, let short = QualityLevel.short(level) { tag(short, .orange) }
+        ForEach(track.versionTags.prefix(2), id: \.self) { tag($0, .secondary) }
+        if track.mvID != nil { tag("MV", .blue) }
+      }
+    }
+  }
+  private func tag(_ text: String, _ color: Color) -> some View {
+    Text(text).font(.system(size: 9, weight: .bold)).foregroundStyle(color)
+      .padding(.horizontal, 3).padding(.vertical, 1)
+      .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(color.opacity(0.7), lineWidth: 0.7))
+  }
+}
+
+/// Labels for NetEase quality levels.
+enum QualityLevel {
+  static let all = ["standard", "exhigh", "lossless", "hires", "jyeffect", "sky", "jymaster"]
+  static func label(_ level: String) -> String {
+    switch level {
+    case "standard": "标准"
+    case "higher": "较高"
+    case "exhigh": "极高"
+    case "lossless": "无损"
+    case "hires": "Hi-Res"
+    case "jyeffect": "高清环绕声"
+    case "sky": "沉浸环绕声"
+    case "jymaster": "超清母带"
+    default: level
+    }
+  }
+  /// Only the tiers worth a badge in a list.
+  static func short(_ level: String) -> String? {
+    switch level {
+    case "lossless": "SQ"
+    case "hires", "jymaster": "HR"
+    default: nil
+    }
+  }
+}
+
+/// Picks one of the account's own playlists, or makes a new one, and adds the songs.
+struct AddToPlaylist: View {
+  let songs: [Song]
+  @Environment(CloudConnection.self) private var cloud
+  @Environment(\.dismiss) private var dismiss
+  @State private var creating = false
+  @State private var working: Int64?
+  @State private var message: String?
+  var body: some View {
+    List {
+      Section {
+        Button("新建歌单", systemImage: "plus.square.on.square") { creating = true }
+          .accessibilityIdentifier("newPlaylist")
+      }
+      Section(songs.count == 1 ? "添加「\(songs[0].title)」到" : "添加 \(songs.count) 首歌曲到") {
+        let liked = cloud.lists.first(where: \.isLikedList)
+        ForEach((liked.map { [$0] } ?? []) + cloud.ownLists) { list in
+          Button {
+            add(to: list)
+          } label: {
+            HStack(spacing: 12) {
+              CloudCover(url: list.cover, seed: String(list.id), side: 44)
+              VStack(alignment: .leading, spacing: 2) {
+                Text(list.isLikedList ? "我喜欢的音乐" : list.name).lineLimit(1)
+                Text("\(list.trackCount ?? 0) 首" + (list.isPrivate ? " · 私密" : "")).font(.caption)
+                  .foregroundStyle(.secondary)
+              }
+              Spacer()
+              if working == list.id { ProgressView() }
+            }.contentShape(Rectangle())
+          }.buttonStyle(.plain).disabled(working != nil)
+        }
+        if cloud.ownLists.isEmpty && cloud.pending.contains(.lists) { ProgressView() }
+      }
+      if let message {
+        Text(message).foregroundStyle(.secondary).font(.footnote)
+      }
+    }.navigationTitle("添加到歌单").navigationBarTitleDisplayMode(.inline)
+      .toolbar { Button("取消") { dismiss() } }
+      .sheet(isPresented: $creating) {
+        NavigationStack { CreatePlaylist { list in add(to: list) } }.presentationDetents([.medium])
+      }
+  }
+  private func add(to list: CloudList) {
+    working = list.id
+    message = nil
+    Task {
+      do {
+        try await cloud.addSongs(songs, to: list.id)
+        NotificationCenter.default.post(name: .playlistChanged, object: list.id)
+        dismiss()
+      } catch {
+        message = "未能添加：" + StreamDeck.describe(error)
+      }
+      working = nil
+    }
+  }
+}
+
+/// Name and visibility for a new playlist.
+struct CreatePlaylist: View {
+  var made: ((CloudList) -> Void)?
+  @Environment(CloudConnection.self) private var cloud
+  @Environment(\.dismiss) private var dismiss
+  @State private var name = ""
+  @State private var hidden = false
+  @State private var working = false
+  @State private var message: String?
+  var body: some View {
+    Form {
+      TextField("歌单名称", text: $name).accessibilityIdentifier("playlistName")
+      Toggle("设为私密歌单", isOn: $hidden)
+      if let message { Text(message).foregroundStyle(.secondary) }
+    }.navigationTitle("新建歌单").navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("创建") {
+            working = true
+            Task {
+              do {
+                let list = try await cloud.createList(
+                  name: name.trimmingCharacters(in: .whitespacesAndNewlines), hidden: hidden)
+                dismiss()
+                made?(list)
+              } catch { message = "创建失败：" + StreamDeck.describe(error) }
+              working = false
+            }
+          }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || working)
+        }
+      }
+  }
+}
+
+/// Every detail NetEase gave for a song.
+struct SongInfo: View {
+  let song: Song
+  @Environment(\.dismiss) private var dismiss
+  var body: some View {
+    let t = song.remote
+    List {
+      Section {
+        HStack(spacing: 14) {
+          Artwork(id: song.id, radius: 10).frame(width: 80, height: 80)
+          VStack(alignment: .leading, spacing: 4) {
+            Text(song.title).font(.headline)
+            if let tr = t?.translated { Text(tr).font(.subheadline).foregroundStyle(.secondary) }
+            TrackBadges(track: t)
+          }
+        }
+      }
+      Section("歌曲") {
+        LabeledContent("艺人", value: t?.artists?.map(\.name).joined(separator: " / ") ?? song.artist)
+        if let album = t?.album { LabeledContent("专辑", value: album) }
+        if let n = t?.trackNumber {
+          LabeledContent("曲目", value: (t?.disc.map { "CD\($0) · " } ?? "") + "第 \(n) 首")
+        }
+        if let date = t?.released { LabeledContent("发行", value: date.formatted(date: .long, time: .omitted)) }
+        if let ms = t?.durationMS { LabeledContent("时长", value: String(format: "%d:%02d", ms / 60000, ms / 1000 % 60)) }
+        if let alias = t?.aliases, !alias.isEmpty { LabeledContent("别名", value: alias.joined(separator: "、")) }
+        if let genre = t?.genre { LabeledContent("类型", value: genre) }
+      }
+      SongCredits(song: song)
+      Section("音源") {
+        LabeledContent("平台", value: song.source)
+        if let level = t?.maxLevel { LabeledContent("最高音质", value: QualityLevel.label(level)) }
+        LabeledContent("会员", value: t?.isVIP == true ? "VIP 歌曲" : (t?.fee == nil ? "未知" : "免费"))
+        if let reason = t?.unplayable { LabeledContent("播放", value: reason) }
+        if t?.mvID != nil { LabeledContent("MV", value: "有") }
+        if let raw = t?.id.rawID { LabeledContent("歌曲 ID", value: raw).textSelection(.enabled) }
+      }
+    }.navigationTitle("歌曲信息").navigationBarTitleDisplayMode(.inline)
+      .toolbar { Button("完成") { dismiss() } }
+  }
+}
+
+/// Quality for any song: the tier NetEase lists, and the live source when it is playing.
+struct SongQuality: View {
+  let song: Song
+  @Environment(Player.self) private var player
+  var body: some View {
+    if player.current == song {
+      QualityView()
+    } else {
+      List {
+        Section("音质") {
+          LabeledContent("最高可用", value: song.remote?.maxLevel.map(QualityLevel.label) ?? "未知")
+          Text("播放后可查看实际码率、格式与采样率，并手动切换音质。").font(.footnote).foregroundStyle(.secondary)
+        }
+      }.navigationTitle("音源与音质").navigationBarTitleDisplayMode(.inline)
+    }
+  }
+}

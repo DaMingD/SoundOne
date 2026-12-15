@@ -1,0 +1,209 @@
+import XCTest
+
+@MainActor final class WelcomeTests: XCTestCase {
+  func launch(webTimeout: Bool = false) -> XCUIApplication {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchEnvironment["MUSIC_TEST_SUITE"] = "MusicUITest." + UUID().uuidString
+    app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+    if webTimeout { app.launchEnvironment["TEST_WEB_TIMEOUT"] = "1" }
+    app.launch()
+    return app
+  }
+  func openProfile(_ app: XCUIApplication) {
+    XCTAssertTrue(app.buttons["个人中心"].waitForExistence(timeout: 5))
+    app.buttons["个人中心"].tap()
+    XCTAssertTrue(app.buttons["storage"].waitForExistence(timeout: 5))
+  }
+  func testWebTimeoutRecovery() {
+    let app = launch(webTimeout: true)
+    // Signed out, the NetEase entry opens phone sign-in directly.
+    app.buttons["openCloud"].tap()
+    let retry = app.buttons["重新打开登录页"]
+    XCTAssertTrue(retry.waitForExistence(timeout: 6))
+    XCTAssertTrue(app.staticTexts["登录页已超时，请重新打开登录页"].exists)
+    retry.tap()
+    XCTAssertTrue(app.buttons["改用扫码登录"].waitForExistence(timeout: 5))
+    app.buttons["改用扫码登录"].tap()
+    XCTAssertTrue(app.buttons["cloudWebEntry"].waitForExistence(timeout: 5))
+  }
+
+  func testPhoneFirst() {
+    let app = launch()
+    XCTAssertFalse(app.staticTexts["QQ音乐"].exists)
+    app.buttons["openCloud"].tap()
+    XCTAssertTrue(app.navigationBars.buttons["扫码登录"].waitForExistence(timeout: 6))
+    XCTAssertTrue(app.webViews.buttons["手机号登录"].waitForExistence(timeout: 20))
+    XCTAssertFalse(app.staticTexts["等待扫码"].exists)
+  }
+  func testGuestCollections() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    let daily = app.buttons["dailyCollection"]
+    XCTAssertTrue(daily.waitForExistence(timeout: 5))
+    daily.tap()
+    XCTAssertTrue(app.navigationBars["每日推荐"].waitForExistence(timeout: 4))
+    app.navigationBars.buttons.firstMatch.tap()
+    app.buttons["heartMode"].tap()
+    XCTAssertTrue(app.buttons["radioChannels"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.tabBars.buttons["漫游"].isSelected)
+    XCTAssertTrue(app.staticTexts["登录网易云音乐"].exists)
+  }
+
+  func testGuest() {
+    let app = launch()
+    XCTAssertFalse(app.buttons["continue"].exists)
+    XCTAssertFalse(app.buttons["connect-1"].exists)
+    app.buttons["skip"].tap()
+    openProfile(app)
+    XCTAssertTrue(app.staticTexts["未登录"].exists)
+  }
+}
+extension WelcomeTests {
+  func testMainNavigation() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    let tabs = app.tabBars.buttons
+    // Nothing has played yet, so no leftover demo song sits in the mini player.
+    XCTAssertFalse(app.buttons["miniPlayer"].exists)
+    tabs["新发现"].tap()
+    let feature = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'feature-'"))
+      .firstMatch
+    XCTAssertTrue(feature.waitForExistence(timeout: 25))
+    feature.tap()
+    XCTAssertTrue(app.buttons["playAll"].waitForExistence(timeout: 25))
+    app.navigationBars.buttons.firstMatch.tap()
+    tabs["漫游"].tap()
+    XCTAssertTrue(app.staticTexts["登录网易云音乐"].waitForExistence(timeout: 5))
+    tabs["资料库"].tap()
+    for id in [0, 1] {
+      XCTAssertTrue(app.buttons["library-\(id)"].waitForExistence(timeout: 3))
+    }
+    XCTAssertFalse(app.buttons["editPins"].exists)
+    XCTAssertTrue(app.staticTexts["登录网易云音乐"].exists)
+  }
+}
+
+extension WelcomeTests {
+  func testSearchDetails() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    app.tabBars.buttons.element(boundBy: 4).tap()
+    XCTAssertFalse(app.buttons["openCloud"].exists)
+    let hot = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'suggest-'"))
+      .firstMatch
+    XCTAssertTrue(hot.waitForExistence(timeout: 25))
+    snapshot("热门搜索", app)
+    let field = app.textFields["searchInput"]
+    field.tap()
+    field.typeText("周杰伦")
+    XCTAssertTrue(app.buttons["hint-周杰伦"].waitForExistence(timeout: 25))
+    field.typeText("\n")
+    let artist = app.buttons["artist-周杰伦"]
+    XCTAssertTrue(artist.waitForExistence(timeout: 25))
+    snapshot("搜索结果", app)
+    artist.tap()
+    XCTAssertTrue(app.buttons["playAll"].waitForExistence(timeout: 25))
+    snapshot("艺人", app)
+    app.navigationBars.buttons.firstMatch.tap()
+    app.buttons["scope-歌曲"].tap()
+    let song = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'song-'")).firstMatch
+    XCTAssertTrue(song.waitForExistence(timeout: 25))
+    app.buttons["scope-专辑"].tap()
+    let album = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'cloudAlbum-'"))
+      .firstMatch
+    XCTAssertTrue(album.waitForExistence(timeout: 25))
+    album.tap()
+    XCTAssertTrue(app.buttons["playAll"].waitForExistence(timeout: 25))
+    app.terminate()
+    app.launch()
+    app.tabBars.buttons.element(boundBy: 4).tap()
+    XCTAssertTrue(app.buttons["history-周杰伦"].waitForExistence(timeout: 4))
+    app.buttons["删除搜索记录周杰伦"].tap()
+    XCTAssertFalse(app.buttons["history-周杰伦"].exists)
+  }
+}
+
+extension WelcomeTests {
+  func testStorage() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    // Browsing 新发现 fills the cover cache.
+    app.tabBars.buttons["新发现"].tap()
+    let feature = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'feature-'"))
+      .firstMatch
+    XCTAssertTrue(feature.waitForExistence(timeout: 25))
+    openProfile(app)
+    app.buttons["storage"].tap()
+    XCTAssertTrue(app.buttons["usage-0"].waitForExistence(timeout: 4))
+    XCTAssertTrue(app.buttons["usage-1"].exists)
+    XCTAssertTrue(app.descendants(matching: .any)["usage-ring"].firstMatch.exists)
+    snapshot("缓存", app)
+    let clear = app.buttons["clearCovers"]
+    if clear.isEnabled {
+      clear.tap()
+      app.buttons.matching(NSPredicate(format: "label BEGINSWITH '清理 '")).firstMatch.tap()
+      XCTAssertTrue(clear.wait(for: \.isEnabled, toEqual: false, timeout: 4))
+    }
+  }
+}
+
+extension WelcomeTests {
+  private func snapshot(_ name: String, _ app: XCUIApplication) {
+    let shot = XCTAttachment(screenshot: app.screenshot())
+    shot.name = name
+    shot.lifetime = .keepAlways
+    add(shot)
+  }
+}
+
+extension WelcomeTests {
+  func testCloudUI() {
+    let app = launch()
+    snapshot("启动入口", app)
+    app.buttons["skip"].tap()
+    app.tabBars.buttons["资料库"].tap()
+    app.buttons["openCloud"].tap()
+    XCTAssertTrue(app.webViews.buttons["手机号登录"].waitForExistence(timeout: 30))
+    snapshot("网页登录", app)
+    XCTAssertTrue(app.staticTexts["等待扫码"].exists == false)
+    app.navigationBars.buttons["扫码登录"].tap()
+    XCTAssertTrue(app.staticTexts["等待扫码"].waitForExistence(timeout: 35))
+    app.buttons["closeLogin"].tap()
+    XCTAssertTrue(app.buttons["openCloud"].waitForExistence(timeout: 5))
+  }
+}
+
+extension WelcomeTests {
+  func testCloudPlay() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    app.tabBars.buttons.element(boundBy: 4).tap()
+    let field = app.textFields["searchInput"]
+    XCTAssertTrue(field.waitForExistence(timeout: 5))
+    field.tap()
+    field.typeText("Pianoboy\n")
+    app.buttons["scope-歌曲"].tap()
+    let row = app.buttons["song--139774"]
+    XCTAssertTrue(row.waitForExistence(timeout: 25))
+    row.tap()
+    XCTAssertTrue(app.buttons["miniPlayer"].waitForExistence(timeout: 8))
+    app.buttons["miniPlayer"].tap()
+    // The shared full-screen player shows the online song.
+    XCTAssertTrue(app.staticTexts["playerTitle"].waitForExistence(timeout: 8))
+    XCTAssertFalse(app.staticTexts["playerTitle"].label.isEmpty)
+    let elapsed = app.staticTexts["elapsedTime"]
+    let advancing = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "label != '0:00' AND label != ''"), object: elapsed)
+    XCTAssertEqual(XCTWaiter.wait(for: [advancing], timeout: 35), .completed)
+    app.buttons["暂停"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["播放"].firstMatch.waitForExistence(timeout: 4))
+    let held = elapsed.label
+    sleep(2)
+    XCTAssertEqual(elapsed.label, held)
+    snapshot("在线播放", app)
+    app.buttons["评论"].firstMatch.tap()
+    XCTAssertTrue(app.descendants(matching: .any)["comment"].firstMatch.waitForExistence(timeout: 25))
+    snapshot("评论", app)
+  }
+}

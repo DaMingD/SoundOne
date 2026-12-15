@@ -1,0 +1,309 @@
+import SwiftUI
+
+/// Which quality to ask NetEase for, from the listener's settings and the current network.
+/// Everything is still capped by what the account and the song allow.
+struct QualityPolicy: Equatable {
+  /// Levels to try, best first.
+  var ladder: [String]
+  var preloadsNext: Bool
+
+  static let order = ["jymaster", "hires", "lossless", "exhigh", "standard"]
+  /// Choices in settings; "auto" means the best the account can play.
+  static let choices = ["auto", "standard", "exhigh", "lossless", "hires"]
+  static func title(_ choice: String) -> String { choice == "auto" ? "自动（最高可用）" : QualityLevel.label(choice) }
+
+  /// Higher is better; unknown levels rank lowest.
+  static func rank(_ level: String) -> Int {
+    ["standard": 1, "higher": 2, "exhigh": 3, "lossless": 4, "hires": 5, "jyeffect": 6, "sky": 7, "jymaster": 8][level] ?? 0
+  }
+
+  /// Levels below `level`, best first.
+  static func below(_ level: String) -> [String] {
+    guard let i = order.firstIndex(of: level) else { return ["exhigh", "standard"] }
+    return Array(order[(i + 1)...])
+  }
+  static func ladder(from choice: String) -> [String] {
+    let top = choice == "auto" ? "hires" : choice
+    return [top] + below(top)
+  }
+
+  @MainActor static func make(
+    prefs: UserDefaults = .musicPreferences, cellular: Bool, constrained: Bool
+  ) -> QualityPolicy {
+    let wifi = prefs.string(forKey: "quality.wifi") ?? "auto"
+    let cell = prefs.string(forKey: "quality.cellular") ?? "auto"
+    var choice = cellular ? cell : wifi
+    if cellular && prefs.bool(forKey: "quality.wifiOnlyHigh") {
+      choice = QualityPolicy.ladder(from: choice).first { ["exhigh", "standard"].contains($0) } ?? "exhigh"
+    }
+    // Low Data Mode, or degrading after network trouble, keeps to standard quality.
+    if constrained && (prefs.object(forKey: "quality.degrade") as? Bool ?? true) { choice = "standard" }
+    let preload = prefs.object(forKey: "preload.next") as? Bool ?? true
+    let preloadCell = prefs.bool(forKey: "preload.cellular")
+    return QualityPolicy(ladder: ladder(from: choice), preloadsNext: preload && (!cellular || preloadCell))
+  }
+
+  @MainActor static var current: QualityPolicy {
+    make(cellular: NetworkMonitor.shared.expensive, constrained: NetworkMonitor.shared.constrained)
+  }
+}
+
+/// How one song hands over to the next.
+struct TransitionSettings: Equatable {
+  enum Mode: Int, CaseIterable {
+    /// Each song starts once the last has fully ended.
+    case off
+    /// The next song is buffered ahead and starts the instant the last ends.
+    case gapless
+    /// The songs overlap, one fading out as the next fades in.
+    case crossfade
+    var title: String {
+      switch self {
+      case .off: "关闭"
+      case .gapless: "无缝播放"
+      case .crossfade: "交叉渐变"
+      }
+    }
+  }
+  var mode: Mode = .gapless
+  /// Crossfade length in seconds (1–12).
+  var seconds: Double = 6
+  /// Albums played in order keep their original segues, never crossfaded.
+  var keepAlbumSegues = true
+  /// Evens out loudness using the gain NetEase sends with each link.
+  var normalize = false
+
+  /// Seconds of overlap; zero unless crossfading.
+  var fade: Double { mode == .crossfade ? seconds : 0 }
+
+  @MainActor static func load(_ prefs: UserDefaults = .musicPreferences) -> TransitionSettings {
+    var t = TransitionSettings()
+    if let raw = prefs.object(forKey: "transition.mode") as? Int, let m = Mode(rawValue: raw) { t.mode = m }
+    if let s = prefs.object(forKey: "transition.seconds") as? Double { t.seconds = min(12, max(1, s)) }
+    if let keep = prefs.object(forKey: "transition.album") as? Bool { t.keepAlbumSegues = keep }
+    t.normalize = prefs.bool(forKey: "transition.normalize")
+    return t
+  }
+  @MainActor static var current: TransitionSettings { load() }
+
+  /// Whether `next` continues `previous` on the same album, in order.
+  static func continuesAlbum(_ previous: MusicTrack?, _ next: MusicTrack?) -> Bool {
+    guard let a = previous, let b = next, let album = a.albumID, album == b.albumID,
+      let n = a.trackNumber, let m = b.trackNumber
+    else { return false }
+    return m == n + 1 && (a.disc ?? "1") == (b.disc ?? "1") || (m == 1 && (Int(b.disc ?? "") ?? 0) == (Int(a.disc ?? "") ?? 0) + 1)
+  }
+
+  /// Equal-power curve: volumes for the outgoing and incoming song at progress `t` (0…1).
+  static func equalPower(_ t: Double) -> (out: Double, in: Double) {
+    let x = min(1, max(0, t))
+    return (cos(x * .pi / 2), sin(x * .pi / 2))
+  }
+
+  /// Volume multiplier for NetEase's loudness gain (dB). Never boosts past full volume.
+  static func loudness(gain: Double?) -> Float {
+    guard let gain, gain.isFinite else { return 1 }
+    return Float(min(1, max(0.25, pow(10, gain / 20))))
+  }
+}
+
+/// What is playing now, at which quality, with the audio details the stream reports.
+private struct CurrentSource: View {
+  @Environment(Player.self) private var player
+  var body: some View {
+    Section {
+      if player.current.isOnline {
+        LabeledContent(player.current.title, value: player.current.source)
+        LabeledContent("实际音质", value: player.qualityLabel).accessibilityIdentifier("actualQuality")
+        if let media = player.streamMedia {
+          if media.isPreview {
+            Label("当前为试听片段，完整播放需要对应的会员权益", systemImage: "exclamationmark.circle")
+              .foregroundStyle(.orange)
+          }
+          if let br = media.bitrate { LabeledContent("码率", value: "\(br / 1000) kbps") }
+          if let format = media.format { LabeledContent("编码格式", value: format.uppercased()) }
+          if let rate = media.sampleRate {
+            LabeledContent("采样率", value: String(format: rate.truncatingRemainder(dividingBy: 1000) == 0 ? "%.0f kHz" : "%.1f kHz", rate / 1000))
+          }
+          if let depth = media.bitDepth { LabeledContent("位深", value: "\(depth) bit") }
+          if let ch = media.channels { LabeledContent("声道", value: ch == 2 ? "立体声" : ch == 1 ? "单声道" : "\(ch) 声道") }
+          if let size = media.size, size > 0 {
+            LabeledContent("文件大小", value: ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
+          }
+          if media.isLocal { LabeledContent("来源", value: "本机下载") }
+        } else {
+          Text("开始播放后显示实际码率与格式").foregroundStyle(.secondary)
+        }
+      } else {
+        Text("还没有播放歌曲").foregroundStyle(.secondary)
+      }
+    } header: {
+      Text("当前音源")
+    } footer: {
+      Text("采样率、位深来自实际音频流；部分格式不提供位深。所有音质以网易云账号权益、歌曲资源和设备能力为准。")
+    }
+  }
+}
+
+/// Re-requests the playing song at another quality.
+private struct ManualQuality: View {
+  @Environment(Player.self) private var player
+  var body: some View {
+    if player.current.isOnline {
+      Section {
+        ForEach(["standard", "exhigh", "lossless", "hires", "jymaster"], id: \.self) { level in
+          Button {
+            player.switchQuality(to: level)
+          } label: {
+            HStack {
+              Text(QualityLevel.label(level)).foregroundStyle(.primary)
+              Spacer()
+              if (player.manualLevel ?? player.streamMedia?.level) == level {
+                Image(systemName: "checkmark").foregroundStyle(.pink)
+              }
+            }
+          }
+        }
+      } header: {
+        Text("切换当前歌曲音质")
+      } footer: {
+        Text("从当前位置以所选音质重新载入；账号或歌曲不支持时会自动使用下一档可用音质。")
+      }
+    }
+  }
+}
+
+struct QualityView: View {
+  @Environment(\.dismiss) private var dismiss
+  var body: some View {
+    NavigationStack {
+      List {
+        CurrentSource()
+        ManualQuality()
+        NavigationLink("播放与音质设置") { PlaybackPreferences() }
+      }.navigationTitle("音源与音质").navigationBarTitleDisplayMode(.inline)
+        .toolbar { Button("完成") { dismiss() } }
+    }
+  }
+}
+
+struct PlaybackPreferences: View {
+  @AppStorage("quality.wifi", store: .musicPreferences) private var wifi = "auto"
+  @AppStorage("quality.cellular", store: .musicPreferences) private var cellular = "auto"
+  @AppStorage("quality.download", store: .musicPreferences) private var download = "lossless"
+  @AppStorage("quality.wifiOnlyHigh", store: .musicPreferences) private var wifiOnlyHigh = false
+  @AppStorage("quality.degrade", store: .musicPreferences) private var degrade = true
+  @AppStorage("preload.next", store: .musicPreferences) private var preload = true
+  @AppStorage("preload.cellular", store: .musicPreferences) private var preloadCell = false
+  @AppStorage("transition.mode", store: .musicPreferences) private var mode = TransitionSettings.Mode.gapless.rawValue
+  @AppStorage("transition.seconds", store: .musicPreferences) private var seconds = 6.0
+  @AppStorage("transition.album", store: .musicPreferences) private var keepAlbum = true
+  @AppStorage("transition.normalize", store: .musicPreferences) private var normalize = false
+  @AppStorage("autoRecommend", store: .musicPreferences) private var autoRecommend = false
+  var body: some View {
+    List {
+      CurrentSource()
+      Section {
+        Picker("Wi-Fi 播放音质", selection: $wifi) {
+          ForEach(QualityPolicy.choices, id: \.self) { Text(QualityPolicy.title($0)).tag($0) }
+        }.accessibilityIdentifier("wifiQuality")
+        Picker("蜂窝网络播放音质", selection: $cellular) {
+          ForEach(QualityPolicy.choices, id: \.self) { Text(QualityPolicy.title($0)).tag($0) }
+        }
+        Toggle("仅 Wi-Fi 下播放高音质", isOn: $wifiOnlyHigh)
+        Toggle("网络受限时自动降级", isOn: $degrade)
+        Picker("下载音质", selection: $download) {
+          ForEach(QualityPolicy.choices.filter { $0 != "auto" }, id: \.self) { Text(QualityLevel.label($0)).tag($0) }
+        }
+      } header: {
+        Text("音质")
+      } footer: {
+        Text("「自动」会请求账号可播放的最高音质。开启「仅 Wi-Fi 高音质」后，蜂窝网络最高使用极高音质；低数据模式下自动降为标准音质。只能试听的歌曲会明确标注为试听片段。")
+      }
+      Section {
+        Toggle("预加载下一首", isOn: $preload)
+        Toggle("蜂窝网络下也预加载", isOn: $preloadCell).disabled(!preload)
+      } header: {
+        Text("预加载")
+      } footer: {
+        Text("在当前歌曲结束前缓冲下一首的开头，让切歌更快、无缝播放和交叉渐变更可靠。关闭后只提前获取链接；开启交叉渐变时，仍会在淡入前几秒缓冲下一首。")
+      }
+      Section {
+        Picker("歌曲衔接", selection: $mode) {
+          ForEach(TransitionSettings.Mode.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
+        }.pickerStyle(.segmented).accessibilityIdentifier("transitionMode")
+        if mode == TransitionSettings.Mode.crossfade.rawValue {
+          VStack(alignment: .leading) {
+            HStack {
+              Text("渐变时长")
+              Spacer()
+              Text("\(Int(seconds)) 秒").monospacedDigit().foregroundStyle(.secondary)
+            }
+            Slider(value: $seconds, in: 1...12, step: 1).accessibilityIdentifier("fadeSeconds")
+          }
+        }
+        CrossfadePreview(mode: TransitionSettings.Mode(rawValue: mode) ?? .gapless, seconds: seconds)
+          .frame(height: 86).listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+        Toggle("专辑顺序播放时保留原始衔接", isOn: $keepAlbum)
+        LabeledContent("AutoMix 智能衔接", value: "暂不提供")
+      } header: {
+        Text("歌曲衔接")
+      } footer: {
+        Text("交叉渐变使用等功率曲线，两首歌同时播放。按专辑顺序播放的连续曲目始终无缝衔接。AutoMix 需要分析节拍、能量与首尾静音，在线音频流暂无法可靠完成这些分析，因此没有用普通渐变冒充，待技术验证后再提供。")
+      }
+      Section {
+        Toggle("响度均衡", isOn: $normalize)
+        LabeledContent("均衡器", value: "暂不支持")
+      } header: {
+        Text("声音")
+      } footer: {
+        Text("响度均衡使用网易云随音源返回的增益值调低过响的歌曲，不会超过原始音量；没有返回增益的歌曲保持原样。均衡器需要实时音频处理，当前播放管线暂不支持。")
+      }
+      Section {
+        Toggle("播放完毕后自动推荐", isOn: $autoRecommend)
+      } footer: {
+        Text("顺序播放到队列末尾时，自动续播与最后一首相似的歌曲。")
+      }
+    }.navigationTitle("播放与音质").navigationBarTitleDisplayMode(.inline)
+  }
+}
+
+/// Two waveforms showing how songs meet: a gap, a clean cut, or an equal-power overlap.
+struct CrossfadePreview: View {
+  let mode: TransitionSettings.Mode
+  let seconds: Double
+  @Environment(\.accessibilityReduceMotion) private var reduce
+  var body: some View {
+    TimelineView(.animation(minimumInterval: 1 / 30, paused: reduce)) { context in
+      Canvas { ctx, size in
+        let phase = reduce ? 0 : context.date.timeIntervalSinceReferenceDate
+        let bars = 64
+        let w = size.width / CGFloat(bars)
+        let overlap = mode == .crossfade ? CGFloat(seconds / 12) * 0.45 + 0.08 : (mode == .gapless ? 0 : -0.06)
+        let split = 0.5
+        for i in 0..<bars {
+          let x = CGFloat(i) / CGFloat(bars)
+          let wave = { (seed: Double) -> CGFloat in
+            CGFloat(0.35 + 0.65 * abs(sin(Double(i) * 0.55 + seed + phase * 2.2) * cos(Double(i) * 0.21 + phase)))
+          }
+          // Outgoing song.
+          let outEnd = split + overlap / 2
+          if x < outEnd {
+            let t = overlap > 0 ? max(0, (x - (split - overlap / 2)) / overlap) : 0
+            let level = overlap > 0 ? TransitionSettings.equalPower(Double(t)).out : 1
+            let h = wave(0) * size.height * 0.42 * CGFloat(level)
+            ctx.fill(Path(roundedRect: CGRect(x: CGFloat(i) * w + 1, y: size.height / 2 - h, width: w - 2, height: h * 2), cornerRadius: 1.5), with: .color(.pink.opacity(0.85)))
+          }
+          // Incoming song.
+          let inStart = split - overlap / 2
+          if x >= inStart + (overlap < 0 ? -overlap : 0) {
+            let t = overlap > 0 ? min(1, (x - inStart) / overlap) : 1
+            let level = overlap > 0 ? TransitionSettings.equalPower(Double(t)).in : 1
+            let h = wave(2.4) * size.height * 0.42 * CGFloat(level)
+            ctx.fill(Path(roundedRect: CGRect(x: CGFloat(i) * w + 1, y: size.height / 2 - h, width: w - 2, height: h * 2), cornerRadius: 1.5), with: .color(.indigo.opacity(x < outEnd ? 0.55 : 0.85)))
+          }
+        }
+      }
+    }.accessibilityLabel("衔接预览：" + mode.title).accessibilityIdentifier("crossfadePreview")
+  }
+}
