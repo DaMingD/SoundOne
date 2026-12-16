@@ -18,20 +18,11 @@ extension UserDefaults {
 struct PreviewApp: App {
   @State private var accounts = MusicAccounts()
   @State private var player = Player()
-  init() {
-    // Music keeps playing with the silent switch on and in the background.
-    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
-  }
   var body: some Scene {
     WindowGroup {
       LaunchView().environment(player).environment(accounts).environment(player.cloud).tint(.pink)
         .defaultAppStorage(.musicPreferences)
-        .onAppear { player.cloud.attach(accounts) }
-        // Reload the account's music whenever the signed-in NetEase account changes.
-        .task(id: accounts.verified[.cloud]?.userID) {
-          player.activity.use(account: accounts.verified[.cloud]?.userID)
-          DownloadCenter.shared.use(account: accounts.verified[.cloud]?.userID)
-          player.accountChanged()
+        .task {
           player.cloud.attach(accounts)
           await player.cloud.refresh()
         }
@@ -132,10 +123,16 @@ struct MainView: View {
     .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) {
       note in
       if let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-        raw == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue
+        let reason = AVAudioSession.RouteChangeReason(rawValue: raw)
       {
-        player.pauseIfPlaying()
+        player.routeChanged(reason)
       }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereLostNotification)) { _ in
+      player.mediaServicesLost()
+    }
+    .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification)) { _ in
+      player.mediaServicesReset()
     }
     .onReceive(NotificationCenter.default.publisher(for: .openHeartMode)) { _ in
       channel = 3
@@ -143,11 +140,13 @@ struct MainView: View {
     }
     .onChange(of: phase) {
       player.background = phase == .background
+      if phase == .active { player.foregrounded() }
       if phase != .active { player.activity.flushStats() }
       if phase != .active {
         player.save()
-      } else if player.cloud.account != nil, CloudConnection.dailyStale(player.cloud.dailyDate),
-                !player.cloud.dailyLoading {
+      } else if player.cloud.canRecover {
+        player.cloud.recoverIfNeeded()
+      } else if player.cloud.shouldRefreshDaily {
         Task { await player.cloud.refresh() }
       }
     }
@@ -183,7 +182,7 @@ extension View {
 private struct MiniProgress: View {
   @Environment(Player.self) private var player
   var body: some View {
-    ProgressView(value: player.position, total: player.duration).tint(.secondary).scaleEffect(
+    ProgressView(value: min(player.position, player.duration), total: max(0.001, player.duration)).tint(.secondary).scaleEffect(
       x: 1, y: 0.5
     ).padding(.horizontal, 25).offset(y: 8)
   }

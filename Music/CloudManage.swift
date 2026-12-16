@@ -50,6 +50,7 @@ extension CloudService {
       let privileges: [CloudPrivilege]?
     }
     var bytes = try await signed("/api/v6/playlist/detail", ["id": id, "n": 1000, "s": 8], needsLogin: false)
+    try check(bytes)
     bytes = Self.dropNullDuplicates(bytes, key: "updateFrequency")
     let reply = try JSONDecoder().decode(Reply.self, from: bytes)
     guard let p = reply.playlist else { throw CloudError.response }
@@ -254,6 +255,7 @@ struct CloudMV: Identifiable, Hashable, Decodable, Sendable {
   private(set) var loaded: Set<Kind> = []
   private(set) var loading: Set<Kind> = []
   private(set) var failed: Set<Kind> = []
+  private(set) var failures: [Kind: String] = [:]
   /// Optimistic overrides, keyed by kind and ID.
   private var overrides: [Key: Bool] = [:]
   @ObservationIgnored private var generation: [Key: Int] = [:]
@@ -265,30 +267,51 @@ struct CloudMV: Identifiable, Hashable, Decodable, Sendable {
     let id: Int64
   }
 
+  private var revision = 0
   func reset() {
+    revision += 1
+    generation = [:]
+    problem = nil
+    loading = []
     albums = []
     artists = []
     mvs = []
     loaded = []
+    failures = [:]
     failed = []
     overrides = [:]
   }
 
   func load(_ kind: Kind, from service: CloudService, force: Bool = false) async {
     guard force || !loaded.contains(kind), !loading.contains(kind) else { return }
+    let version = revision
     loading.insert(kind)
-    defer { loading.remove(kind) }
+    defer { if version == revision { loading.remove(kind) } }
     do {
       switch kind {
-      case .album: albums = try await service.savedAlbums()
-      case .artist: artists = try await service.followedArtists()
-      case .mv: mvs = try await service.savedMVs()
+      case .album:
+        let result = try await service.savedAlbums()
+        guard revision == version, !Task.isCancelled else { return }
+        albums = result
+      case .artist:
+        let result = try await service.followedArtists()
+        guard revision == version, !Task.isCancelled else { return }
+        artists = result
+      case .mv:
+        let result = try await service.savedMVs()
+        guard revision == version, !Task.isCancelled else { return }
+        mvs = result
       case .playlist: return
       }
       loaded.insert(kind)
       failed.remove(kind)
+      failures[kind] = nil
     } catch {
-      if !Task.isCancelled { failed.insert(kind) }
+      guard version == revision, !Task.isCancelled else { return }
+      failed.insert(kind)
+      failures[kind] = PlaybackErrors.message(error)
+      let (category, code) = PlaybackErrors.classify(error)
+      PlaybackDiagnostics.shared.record(song: "-", stage: .library, category, code: code)
     }
   }
 
@@ -309,6 +332,7 @@ struct CloudMV: Identifiable, Hashable, Decodable, Sendable {
   @discardableResult
   func toggle(_ kind: Kind, _ id: Int64, to on: Bool, send: @escaping () async throws -> Void,
               album: CloudAlbum? = nil, artist: CloudArtist? = nil) async -> Bool {
+    let version = revision
     let key = Key(kind: kind, id: id)
     let n = (generation[key] ?? 0) + 1
     generation[key] = n
@@ -318,7 +342,7 @@ struct CloudMV: Identifiable, Hashable, Decodable, Sendable {
       try await send()
       return true
     } catch {
-      guard generation[key] == n else { return true }
+      guard version == revision, generation[key] == n else { return true }
       overrides[key] = !on
       apply(kind, id, !on, album: album, artist: artist)
       problem = (on ? "收藏" : "取消收藏") + "未能同步到网易云：" + StreamDeck.describe(error)

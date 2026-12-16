@@ -62,10 +62,17 @@ struct RichLyrics: Codable, Equatable, Sendable {
     var credits = [LyricCredit]()
     let words = parseYRC(yrc ?? "", credits: &credits)
     var base: [LyricLine]
-    if !words.isEmpty {
-      base = words
+    var plainCredits = [LyricCredit]()
+    let plain = parseLRC(lrc ?? "", credits: &plainCredits)
+    // Some word tracks only contain the opening fragment of the song.
+    let lastWordEnd = words.last?.end ?? 0
+    let truncated = lastWordEnd + 15 < (plain.last?.0 ?? 0)
+      && (words.count * 2 < plain.count || plain.filter { $0.0 > lastWordEnd + 1 }.count >= 3)
+    if words.isEmpty || truncated {
+      credits = plainCredits
+      base = plain.map { LyricLine(time: $0.0, text: $0.1) }
     } else {
-      base = parseLRC(lrc ?? "", credits: &credits).map { LyricLine(time: $0.0, text: $0.1) }
+      base = words
     }
     // Leading credit lines such as "作词 : 周杰伦" belong in the credits, not on screen.
     while let first = base.first, let credit = credit(from: first.text) {
@@ -115,6 +122,9 @@ struct RichLyrics: Codable, Equatable, Sendable {
 
   static func parseLRC(_ text: String, credits: inout [LyricCredit]) -> [(Double, String)] {
     var rows = [(Double, String)]()
+    // LRC positive offsets advance the lyrics, in milliseconds.
+    let offset = text.firstMatch(of: /\[offset:\s*([+-]?\d+)\]/.ignoresCase())
+      .flatMap { Double($0.output.1) }.map { $0 / 1000 } ?? 0
     let tag = /\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)\]/
     for raw in text.components(separatedBy: .newlines) {
       let line = raw.trimmingCharacters(in: .whitespaces)
@@ -128,7 +138,7 @@ struct RichLyrics: Codable, Equatable, Sendable {
       guard !body.isEmpty else { continue }
       for stamp in stamps {
         let seconds = Double(stamp.output.2.replacingOccurrences(of: ":", with: ".")) ?? 0
-        rows.append(((Double(stamp.output.1) ?? 0) * 60 + seconds, body))
+        rows.append((max(0, (Double(stamp.output.1) ?? 0) * 60 + seconds - offset), body))
       }
     }
     return rows.sorted { $0.0 < $1.0 }
@@ -154,6 +164,11 @@ struct RichLyrics: Codable, Equatable, Sendable {
                   text: String($0.output.3))
       }.filter { !$0.text.isEmpty }
       let body = timed.map(\.text).joined().trimmingCharacters(in: .whitespaces)
+      if timed.isEmpty {
+        let plain = rest.trimmingCharacters(in: .whitespaces)
+        if !plain.isEmpty { lines.append(LyricLine(time: start, end: start + length, text: plain)) }
+        continue
+      }
       guard !body.isEmpty else { continue }
       lines.append(LyricLine(time: start, end: start + length, text: body, words: timed))
     }
@@ -239,12 +254,12 @@ struct LyricSettingsView: View {
         } maximumValueLabel: { Image(systemName: "textformat.size.larger") }
       }
       Section {
-        Stepper(value: $offset, in: -5...5, step: 0.25) {
+        Stepper(value: $offset, in: -5...5, step: 0.05) {
           LabeledContent("歌词偏移", value: offset == 0 ? "0 秒" : String(format: "%+.2f 秒", offset))
         }
         if offset != 0 { Button("恢复默认") { offset = 0 } }
       } footer: {
-        Text("歌词比声音慢时调大，快时调小。对所有歌曲生效。")
+        Text("歌词比声音慢时调大，快时调小。点击歌词也会按这个偏移量跳转。")
       }
       if let rich, !rich.credits.isEmpty || rich.lyricBy != nil {
         Section("制作信息") {

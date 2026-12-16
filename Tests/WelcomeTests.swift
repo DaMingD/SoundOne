@@ -40,6 +40,7 @@ import XCTest
     let app = launch()
     app.buttons["skip"].tap()
     let daily = app.buttons["dailyCollection"]
+    XCTAssertFalse(app.staticTexts["最近播放"].exists)
     XCTAssertTrue(daily.waitForExistence(timeout: 5))
     daily.tap()
     XCTAssertTrue(app.navigationBars["每日推荐"].waitForExistence(timeout: 4))

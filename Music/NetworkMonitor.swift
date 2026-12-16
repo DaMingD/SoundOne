@@ -8,23 +8,31 @@ import Observation
   /// Cellular, personal hotspot or a connection marked as metered.
   private(set) var expensive = false
   private(set) var constrained = false
-  /// Called when the device goes from offline back to online.
+  enum Link: String, Codable, Sendable {
+    case unknown, offline, wifi, cellular, wired, other
+  }
+  private(set) var link: Link = .unknown
+  /// Fired once per real reconnect or interface change, never on the first online sample.
   @ObservationIgnored var onRestore: (() -> Void)?
   @ObservationIgnored private let monitor = NWPathMonitor()
 
-  private init() {
+  init(monitoring: Bool = true) {
+    guard monitoring else { return }
     monitor.pathUpdateHandler = { [weak self] path in
       let online = path.status == .satisfied
+      let link: Link = !online ? .offline : path.usesInterfaceType(.wifi) ? .wifi :
+        path.usesInterfaceType(.cellular) ? .cellular : path.usesInterfaceType(.wiredEthernet) ? .wired : .other
       let costly = path.isExpensive
       let low = path.isConstrained
-      Task { @MainActor in self?.update(online: online, expensive: costly, constrained: low) }
+      Task { @MainActor in self?.update(link, expensive: costly, constrained: low) }
     }
     monitor.start(queue: DispatchQueue(label: "dev.daming.MusicStudio.network"))
   }
 
-  private func update(online: Bool, expensive: Bool, constrained: Bool) {
-    let back = online && !connected
-    connected = online
+  func update(_ next: Link, expensive: Bool = false, constrained: Bool = false) {
+    let back = next != .offline && next != .unknown && link != .unknown && link != next
+    link = next
+    connected = next != .offline
     self.expensive = expensive
     self.constrained = constrained
     if back { onRestore?() }

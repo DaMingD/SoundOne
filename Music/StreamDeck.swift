@@ -3,17 +3,52 @@ import AVFoundation
 /// Streams one online song for the main `Player`. The URL is resolved lazily on first play,
 /// so restoring a queue at launch stays silent and makes no network request.
 @MainActor final class StreamDeck {
-  enum FailureKind { case network, unavailable, other }
+  enum FailureKind { case stalled, network, unavailable, refused, login, other }
 
   let track: MusicTrack
   private let resolveURL: (TrackID) async throws -> PlaybackResource
-  private let player = AVPlayer()
+  private var player = AVPlayer()
+  private var queued: AVPlayerItem?
+  private var queueObserver: NSKeyValueObservation?
+  var hasSuccessor: Bool { queued != nil }
   private var resolving: Task<Void, Never>?
   private var endObserver: NSObjectProtocol?
+  private var failureObserver: NSObjectProtocol?
   private var statusObserver: NSKeyValueObservation?
   private var wantsPlay = false
   private var startAt = 0.0
+  private var seekGeneration = 0
+  private var seekInFlight = false
+  private(set) var seeking = false
   private var lastRetry: Date?
+  private var lastSample = 0.0
+  private var lastAdvance = ContinuousClock.now
+  private(set) var advancing = false
+
+  func resetProgress() {
+    progressWatch = ProgressWatch()
+    advancing = false
+    lastSample = currentTime
+    lastAdvance = .now
+  }
+  private var progressWatch = ProgressWatch()
+  struct ProgressWatch {
+    private var anchor: Double?
+    private var since = ContinuousClock.now
+    private var previousSample: ContinuousClock.Instant?
+    mutating func stalled(at seconds: Double, now: ContinuousClock.Instant = .now,
+                          maximumGap: Duration? = nil) -> Bool {
+      // A suspended process did not observe the intervening playback clock.
+      if let maximumGap, let previousSample, previousSample.duration(to: now) > maximumGap { anchor = nil }
+      previousSample = now
+      if let anchor, abs(anchor - seconds) < 0.05 {
+        return since.duration(to: now) >= .seconds(15)
+      }
+      anchor = seconds
+      since = now
+      return false
+    }
+  }
   private(set) var resource: PlaybackResource?
   private(set) var resolvedAt: Date?
   private(set) var failure: String?
@@ -65,13 +100,24 @@ import AVFoundation
       || (item.loadedTimeRanges.first?.timeRangeValue.duration.seconds ?? 0) > 3
   }
 
+  var motion: AudioSample.Motion {
+    if ended { return .ended }
+    guard wantsPlay else { return .paused }
+    if seeking { return .seeking }
+    if player.currentItem == nil { return .resolving }
+    if player.timeControlStatus == .waitingToPlayAtSpecifiedRate { return .buffering }
+    return advancing ? .advancing : .stationary
+  }
+  var muted: Bool { player.isMuted || player.volume == 0 }
+  var onStall: (() -> Void)?
+
   var buffering: Bool {
     wantsPlay
-      && (player.currentItem == nil || player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+      && (seeking || player.currentItem == nil || player.timeControlStatus != .playing || !advancing)
   }
 
   var currentTime: Double {
-    guard player.currentItem != nil else { return startAt }
+    guard !seeking, player.currentItem != nil else { return startAt }
     let t = player.currentTime().seconds
     return t.isFinite ? max(0, t) : startAt
   }
@@ -81,19 +127,24 @@ import AVFoundation
     return d
   }
 
-  /// Signed links expire after about twenty minutes.
+  /// A streamed link close to the expiry NetEase stated (or a short default when it did not).
   private var stale: Bool {
-    guard let resolvedAt, resource?.isLocal != true else { return false }
-    return Date.now.timeIntervalSince(resolvedAt) > 18 * 60
+    guard let resource, !resource.isLocal else { return false }
+    if let expires = resource.expiresAt { return expires.timeIntervalSinceNow < 60 }
+    guard let resolvedAt else { return false }
+    return Date.now.timeIntervalSince(resolvedAt) > CloudSongURL.fallbackLifetime - 60
   }
 
   func play(from seconds: Double) {
+    resetProgress()
+    if player.currentItem?.status == .failed || failure != nil { dropItem() }
     wantsPlay = true
     ended = false
     failure = nil
+    failureCode = nil
     if player.currentItem != nil && !stale {
-      if abs(currentTime - seconds) > 0.5 { seek(seconds) }
-      player.play()
+      if abs(currentTime - seconds) > 0.001 { seek(seconds) }
+      if !seeking { player.play() }
     } else {
       if stale { dropItem() }
       startAt = seconds
@@ -105,20 +156,65 @@ import AVFoundation
     wantsPlay = false
     startAt = currentTime
     player.pause()
+    advancing = false
+    if resolving != nil {
+      resolving?.cancel()
+      resolving = nil
+      loadGeneration += 1
+    }
   }
 
   func seek(_ seconds: Double) {
+    resetProgress()
+    ended = false
     startAt = seconds
+    seekGeneration += 1
     guard player.currentItem != nil else { return }
-    player.seek(
-      to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero,
-      toleranceAfter: .zero)
+    seeking = true
+    player.pause()
+    runPendingSeek()
+  }
+
+  // AVPlayer can interrupt a previous seek. Serialize and collapse intermediate taps.
+  private func runPendingSeek(retry: Bool = true) {
+    guard seeking, !seekInFlight, player.currentItem?.status == .readyToPlay else { return }
+    seekInFlight = true
+    let token = seekGeneration
+    if let duration { startAt = min(startAt, max(0, duration - 0.01)) }
+    player.seek(to: CMTime(seconds: startAt, preferredTimescale: 60_000),
+                toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item = player.currentItem] finished in
+      Task { @MainActor in
+        guard let self, let item, self.player.currentItem === item else { return }
+        self.seekInFlight = false
+        guard self.seekGeneration == token else {
+          self.runPendingSeek()
+          return
+        }
+        let actual = self.player.currentTime().seconds
+        if retry && (!finished || !actual.isFinite || abs(actual - self.startAt) > 0.08) {
+          self.runPendingSeek(retry: false)
+          return
+        }
+        self.seeking = false
+        self.resetProgress()
+        if self.wantsPlay { self.player.play() }
+      }
+    }
+  }
+
+  private func cancelSeek() {
+    seekGeneration += 1
+    seeking = false
+    seekInFlight = false
+    player.currentItem?.cancelPendingSeeks()
   }
 
   /// Fetches a fresh link and continues from `seconds`, e.g. after the network returns.
   func reload(from seconds: Double) {
+    resetProgress()
     dropItem()
     failure = nil
+    failureCode = nil
     startAt = seconds
     load(autoplay: true)
   }
@@ -126,33 +222,82 @@ import AVFoundation
   private func dropItem() {
     resolving?.cancel()
     resolving = nil
-    if resource?.isLocal != true { resource = nil }
+    if resource?.isLocal != true {
+      if resource != nil { invalidate?() }
+      resource = nil
+    }
+    cancelSeek()
+    cancelSuccessor()
     player.replaceCurrentItem(with: nil)
   }
 
   /// Surfaces a failed item; called from the player's clock.
-  func check() {
-    guard player.currentItem?.status == .failed else { return }
-    let error = player.currentItem?.error as NSError?
-    // Signed links expire. Fetch a fresh one before giving up, at most once a minute.
-    if wantsPlay && (lastRetry.map { Date.now.timeIntervalSince($0) > 60 } ?? true) {
-      lastRetry = .now
-      reload(from: currentTime)
+  func check(lastPosition: Double = 0) {
+    let sample = currentTime
+    if !wantsPlay || seeking || player.timeControlStatus != .playing || sample < lastSample {
+      advancing = false
+    } else if sample > lastSample {
+      advancing = true
+      lastAdvance = .now
+    } else if lastAdvance.duration(to: .now) >= .seconds(1) {
+      advancing = false
+    }
+    lastSample = sample
+    guard player.currentItem?.status == .failed else {
+      guard wantsPlay, !ended, player.currentItem != nil,
+            progressWatch.stalled(at: sample, maximumGap: .seconds(4)) else { return }
+      let at = currentTime
+      onStall?()
+      if lastRetry.map({ Date.now.timeIntervalSince($0) >= 60 }) ?? true {
+        lastRetry = .now
+        reload(from: at)
+      } else {
+        pause()
+        failureKind = .stalled
+        failure = "音频长时间未响应，轻点播放重试"
+        dropItem()
+      }
       return
     }
-    failureKind = Self.kind(of: error)
-    let detail = error.map { "\($0.domain == AVFoundationErrorDomain ? "AV" : $0.domain) \($0.code)" }
-    failure = "音频加载失败，请稍后再试。（\(detail ?? "未知错误")）"
+    itemFailed(player.currentItem?.error as NSError?, lastPosition: lastPosition)
+  }
+
+  private func itemFailed(_ error: NSError?, lastPosition: Double) {
+    guard failure == nil else { return }
+    let status = player.currentItem?.errorLog()?.events.last?.errorStatusCode
+    let cause: Error? = status.flatMap { [401, 403, 429].contains($0) ? LoginIssue.http($0) : nil } ?? error
+    let kind = Self.kind(of: cause)
+    let code = cause.flatMap { PlaybackErrors.classify($0).1 }
+    PlaybackDiagnostics.shared.record(song: "-", stage: .load, Player.category(kind), code: code)
+    // Signed links expire. Fetch a fresh one before giving up, at most once a minute.
+    if wantsPlay, kind == .other, code != 403, resource?.isLocal != true,
+       lastRetry.map({ Date.now.timeIntervalSince($0) > 60 }) ?? true {
+      lastRetry = .now
+      reload(from: currentTime > 0 ? currentTime : lastPosition)
+      return
+    }
+    failureKind = kind
+    failureCode = code
+    if let cause, kind == .refused || kind == .login || code == 403 {
+      failure = PlaybackErrors.message(cause)
+    } else {
+      failure = "音频加载失败，请稍后再试。" + (code.map { "（\($0)）" } ?? "")
+    }
     wantsPlay = false
   }
 
   func stop() {
     resolving?.cancel()
     resolving = nil
+    loadGeneration += 1
     wantsPlay = false
     player.pause()
+    cancelSeek()
+    cancelSuccessor()
     player.replaceCurrentItem(with: nil)
+    if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
     if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+    failureObserver = nil
     endObserver = nil
     statusObserver = nil
   }
@@ -160,8 +305,12 @@ import AVFoundation
   private func load(autoplay: Bool) {
     if autoplay { wantsPlay = true }
     guard resolving == nil else { return }
+    loadGeneration += 1
+    let generation = loadGeneration
     resolving = Task { [weak self] in
-      guard let self else { return }
+      guard let self, !Task.isCancelled else { return }
+      // Only this load clears `resolving`; an older cancelled one must not clear a newer one.
+      defer { if self.loadGeneration == generation { self.resolving = nil } }
       do {
         let media: PlaybackResource
         if let resource = self.resource {
@@ -175,37 +324,47 @@ import AVFoundation
         // Attach the item only when playback (or preloading) is wanted; a prefetch keeps the URL.
         if self.wantsPlay || self.preloading { self.attach(media) }
       } catch {
-        if !Task.isCancelled {
+        // A cancelled lookup (song left, account changed) is not a playback failure.
+        if !Task.isCancelled && self.loadGeneration == generation {
+          if PlaybackErrors.classify(error).0 == .cancelled {
+            guard self.wantsPlay else { return }
+            self.failureKind = .other
+            self.failure = "音频加载中断，轻点播放重试"
+            self.wantsPlay = false
+            return
+          }
           self.failure = Self.describe(error)
           self.failureKind = Self.kind(of: error)
+          self.failureCode = PlaybackErrors.classify(error).1
           self.wantsPlay = false
         }
       }
-      self.resolving = nil
     }
   }
+  private var loadGeneration = 0
+  /// Platform code of the last failure, for diagnostics.
+  private(set) var failureCode: Int?
+  /// Forgets a cached link for this song (it failed or went stale), before fetching again.
+  var invalidate: (() -> Void)?
 
   static func kind(of error: Error?) -> FailureKind {
     guard let error else { return .other }
-    if case CloudError.noAudio = error { return .unavailable }
-    let ns = error as NSError
-    let networkCodes: Set<Int> = [
-      NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut,
-      NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed,
-      NSURLErrorDataNotAllowed, NSURLErrorInternationalRoamingOff,
-    ]
-    if ns.domain == NSURLErrorDomain && networkCodes.contains(ns.code) { return .network }
-    if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError, underlying.domain == NSURLErrorDomain,
-      networkCodes.contains(underlying.code)
-    {
-      return .network
+    switch PlaybackErrors.classify(error).0 {
+    case .network: return .network
+    case .unavailable, .quality: return .unavailable
+    case .refused: return .refused
+    case .login: return .login
+    default: return .other
     }
-    if !NetworkMonitor.shared.connected { return .network }
-    return .other
   }
 
   static func describe(_ error: Error) -> String {
+    let (category, code) = PlaybackErrors.classify(error)
+    if !(error is PlaybackIssue), [.login, .refused, .network].contains(category) || code == 403 {
+      return PlaybackErrors.message(error)
+    }
     switch error {
+    case let issue as PlaybackIssue: return issue.localizedDescription
     case let issue as LoginIssue: return "暂时无法获取音源：\(issue.localizedDescription)"
     case let issue as CloudError: return issue.localizedDescription
     case ServiceError.invalidSession: return "网易云登录已过期，请重新登录。"
@@ -217,28 +376,112 @@ import AVFoundation
     }
   }
 
-  private func attach(_ media: PlaybackResource) {
-    let item = AVPlayerItem(url: media.url)
+  // Only the active deck owns the audio queue. The successor resolves its URL without
+  // opening a second stream, then takes ownership when AVFoundation changes items.
+  func enableAlbumQueue() {
+    guard player.currentItem == nil, !(player is AVQueuePlayer) else { return }
+    let queue = AVQueuePlayer()
+    queue.actionAtItemEnd = .pause
+    queue.volume = player.volume
+    player = queue
+  }
+
+  func enqueue(_ next: StreamDeck) -> Bool {
+    guard let player = player as? AVQueuePlayer else { return false }
+    guard let media = next.resource, !next.stale, !media.isPreview,
+      let current = resource, !current.isPreview, next.player.currentItem == nil,
+      player.currentItem?.status == .readyToPlay, wantsPlay, !seeking else { return false }
+    if let queued { return queued.status != .failed }
+    let item = Self.makeItem(media)
+    guard player.canInsert(item, after: player.currentItem) else { return false }
+    queued = item
+    player.insert(item, after: player.currentItem)
+    queueObserver = player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
+      Task { @MainActor in self?.checkSuccessor() }
+    }
+    player.actionAtItemEnd = .advance
+    return true
+  }
+
+  func checkSuccessor() {
+    guard let queued, player.currentItem === queued, wantsPlay else { return }
+    onEnd?()
+  }
+
+  func cancelSuccessor() {
+    guard let queued else { return }
+    queueObserver = nil
+    self.queued = nil
+    player.actionAtItemEnd = .pause
+    if player.currentItem === queued { player.pause() }
+    (player as? AVQueuePlayer)?.remove(queued)
+  }
+
+  func transferQueue(to next: StreamDeck) -> Bool {
+    guard let queued, player.currentItem === queued else { return false }
+    queueObserver = nil
+    self.queued = nil
+    player.actionAtItemEnd = .pause
+    let empty = next.player
+    next.player = player
+    player = empty
+    next.wantsPlay = true
+    next.resetProgress()
+    next.observePlayback(queued)
+    next.measure(queued)
+    return true
+  }
+
+  private static func makeItem(_ media: PlaybackResource) -> AVPlayerItem {
+    let asset = AVURLAsset(url: media.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+    let item = AVPlayerItem(asset: asset)
     item.preferredForwardBufferDuration = 20
+    return item
+  }
+
+  private func observePlayback(_ item: AVPlayerItem) {
+    if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
     if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+    failureObserver = NotificationCenter.default.addObserver(
+      forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main
+    ) { [weak self, weak item] note in
+      MainActor.assumeIsolated {
+        guard let self, let item, self.player.currentItem === item, self.wantsPlay else { return }
+        self.itemFailed(note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError,
+                        lastPosition: self.lastSample)
+      }
+    }
     endObserver = NotificationCenter.default.addObserver(
       forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
-    ) { [weak self] _ in
+    ) { [weak self, weak item] _ in
       MainActor.assumeIsolated {
-        guard let self else { return }
+        guard let self, let item, self.queued == nil, self.player.currentItem === item, self.wantsPlay,
+          !self.seeking || self.startAt >= (self.duration ?? .infinity) - 0.02 else { return }
+        self.wantsPlay = false
         self.ended = true
         self.onEnd?()
       }
     }
+  }
+
+  private func attach(_ media: PlaybackResource) {
+    cancelSuccessor()
+    let item = Self.makeItem(media)
+    observePlayback(item)
     player.replaceCurrentItem(with: item)
-    if startAt > 0.5 { seek(startAt) }
-    if wantsPlay { player.play() }
+    seeking = startAt > 0
+    if wantsPlay && !seeking { player.play() }
     // A paused item keeps buffering. Once it is ready, preroll so the first frames are hot.
     // (Prerolling before the item is ready raises an exception.)
-    statusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+    statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
       guard item.status == .readyToPlay else { return }
       Task { @MainActor in
-        guard let self, self.player.currentItem === item, self.preloading, !self.wantsPlay,
+        guard let self, self.player.currentItem === item else { return }
+        if self.seeking {
+          self.runPendingSeek()
+          return
+        }
+        guard self.preloading, !self.wantsPlay,
           self.player.status == .readyToPlay, self.player.rate == 0
         else { return }
         self.player.preroll(atRate: 1) { _ in }

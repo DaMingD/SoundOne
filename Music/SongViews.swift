@@ -131,12 +131,12 @@ struct Transport: View {
       if !compact {
         Button("上一首", systemImage: "backward.fill") { player.previousTrack() }
       }
-      Button(player.playing ? "暂停" : "播放", systemImage: player.playing ? "pause.fill" : "play.fill")
+      Button(player.playbackRequested ? "暂停" : "播放", systemImage: player.playbackRequested ? "pause.fill" : "play.fill")
       {
         player.toggle()
       }.font(.system(size: compact ? 21 : 42))
         .overlay {
-          if player.buffering {
+          if player.buffering || player.waitingForNetwork {
             ProgressView().controlSize(compact ? .small : .regular).allowsHitTesting(false)
               .offset(y: compact ? 16 : 30)
           }

@@ -60,14 +60,20 @@ struct PlayAllBar: View {
   let songs: [Song]
   var playTitle = "播放"
   @Environment(Player.self) private var player
+  var orderedAlbum = false
+  @Environment(\.queueSource) private var source
   var body: some View {
     HStack(spacing: 12) {
       Button {
-        if let first = songs.first { player.select(first, in: songs) }
+        if let first = songs.first {
+          if orderedAlbum { player.setMode(.sequence) }
+          player.select(first, in: songs, from: source)
+        }
       } label: {
         Label(playTitle, systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 44)
       }.accessibilityIdentifier("playAll")
       Button {
+        if orderedAlbum { return player.shuffle(songs, from: source) }
         let mixed = songs.shuffled()
         if let first = mixed.first { player.select(first, in: mixed) }
       } label: {

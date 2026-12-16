@@ -48,7 +48,9 @@ let loginLog = Logger(subsystem: "dev.daming.MusicStudio", category: "CloudLogin
     web.uiDelegate = self
     web.allowsBackForwardNavigationGestures = true
   }
+  private var navigationFailure: Error?
   func start() {
+    navigationFailure = nil
     webLogin = false
     let path = "/robots.txt"
     web.load(URLRequest(url: URL(string: "https://music.163.com" + path)!))
@@ -62,11 +64,13 @@ let loginLog = Logger(subsystem: "dev.daming.MusicStudio", category: "CloudLogin
 
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
                withError error: Error) {
-    if webLogin && (error as NSError).code != NSURLErrorCancelled { loginPageFailed = true }
+    guard (error as NSError).code != NSURLErrorCancelled else { return }
+    if webLogin { loginPageFailed = true } else { navigationFailure = error }
   }
 
   func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-    if webLogin && (error as NSError).code != NSURLErrorCancelled { loginPageFailed = true }
+    guard (error as NSError).code != NSURLErrorCancelled else { return }
+    if webLogin { loginPageFailed = true } else { navigationFailure = error }
   }
 
   func openLoginPage() {
@@ -75,28 +79,32 @@ let loginLog = Logger(subsystem: "dev.daming.MusicStudio", category: "CloudLogin
     web.load(URLRequest(url: Self.loginPage))
   }
 
-  /// Whether the isolated store holds a NetEase session. The cookie value is never read out.
-  func hasSession() async -> Bool {
-    let cookies = await web.configuration.websiteDataStore.httpCookieStore.allCookies()
-    return cookies.contains {
-      $0.name == "MUSIC_U" && !$0.value.isEmpty
-        && ($0.domain == "music.163.com" || $0.domain.hasSuffix(".163.com"))
-        && ($0.expiresDate.map { $0 > .now } ?? true)
+  // The isolated store can contain cookies belonging to other sign-in pages.
+  // Match the music site first, and never mix two scopes when names collide.
+  nonisolated static func musicSession(_ cookies: [HTTPCookie], now: Date = .now) -> [String: String] {
+    let valid = cookies.filter {
+      ($0.name == "MUSIC_U" || $0.name == "__csrf") && !$0.value.isEmpty
+        && $0.path == "/" && ($0.expiresDate.map { $0 > now } ?? true)
     }
+    for scope in ["music.163.com", ".music.163.com", ".163.com"] {
+      let scoped = valid.filter { $0.domain.lowercased() == scope }
+      let logins = Set(scoped.filter { $0.name == "MUSIC_U" }.map(\.value))
+      guard !logins.isEmpty else { continue }
+      guard logins.count == 1, let login = logins.first else { return [:] }
+      var values = ["MUSIC_U": login]
+      let tokens = Set(scoped.filter { $0.name == "__csrf" }.map(\.value))
+      if tokens.count == 1 { values["__csrf"] = tokens.first }
+      return values
+    }
+    return [:]
   }
 
-  // Authorization pages that open a new window stay in this isolated view.
-  /// Session values for signed requests, held in memory only for the request.
+  func hasSession() async -> Bool {
+    await sessionValues()["MUSIC_U"] != nil
+  }
+
   func sessionValues() async -> [String: String] {
-    let cookies = await web.configuration.websiteDataStore.httpCookieStore.allCookies()
-    var values = [String: String]()
-    for c in cookies
-    where (c.domain.hasSuffix("163.com")) && ["MUSIC_U", "__csrf"].contains(c.name)
-      && !c.value.isEmpty && (c.expiresDate.map { $0 > .now } ?? true)
-    {
-      values[c.name] = c.value
-    }
-    return values
+    Self.musicSession(await web.configuration.websiteDataStore.httpCookieStore.allCookies())
   }
 
   func webView(
@@ -123,14 +131,17 @@ let loginLog = Logger(subsystem: "dev.daming.MusicStudio", category: "CloudLogin
   }
   func request(_ path: String, form: [String: String]? = nil) async throws -> Data {
     for _ in 0..<160 {
+      if let navigationFailure { throw navigationFailure }
       if web.url != nil && !web.isLoading { break }
       try await Task.sleep(for: .milliseconds(100))
     }
+    if web.isLoading { throw URLError(.timedOut) }
     guard web.url?.host == "music.163.com", web.url?.scheme == "https" else {
       throw CloudError.wrongPage
     }
     try Task.checkCancellation()
-    let value = try await web.callAsyncJavaScript(
+    let value = try await CloudDeadline.run(.seconds(16)) { [web] in
+      try await web.callAsyncJavaScript(
       """
       if (location.origin !== 'https://music.163.com') return null;
       const options = {credentials:'same-origin', redirect:'error', cache:'no-store',
@@ -139,7 +150,13 @@ let loginLog = Logger(subsystem: "dev.daming.MusicStudio", category: "CloudLogin
         options.method = 'POST';
         options.body = new URLSearchParams(form);
       }
-      const r = await fetch(path, options);
+      let r;
+      try { r = await fetch(path, options); }
+      catch (e) {
+        if (e.name === 'TimeoutError') return -1001;
+        if (!navigator.onLine) return -1009;
+        throw e;
+      }
       if (!r.ok) return r.status;
       const j = await r.json();
       if (path === '/api/w/nuser/account/get') {
@@ -148,8 +165,12 @@ let loginLog = Logger(subsystem: "dev.daming.MusicStudio", category: "CloudLogin
       if (path === '/api/login/qrcode/client/login') return JSON.stringify({code:j.code});
       return JSON.stringify(j);
       """, arguments: ["path": path, "form": form ?? [:]], in: nil, contentWorld: .defaultClient)
+    }
     try Task.checkCancellation()
-    if let status = value as? Int { throw LoginIssue.http(status) }
+    if let status = value as? Int {
+      if status < 0 { throw URLError(URLError.Code(rawValue: status)) }
+      throw LoginIssue.http(status)
+    }
     guard let text = value as? String else { throw LoginIssue.malformed }
     return Data(text.utf8)
   }
@@ -218,7 +239,8 @@ let loginLog = Logger(subsystem: "dev.daming.MusicStudio", category: "CloudLogin
       try Task.checkCancellation()
       let bytes = try await request("/api/user/playlist?uid=\(id)&limit=100&offset=\(lists.count)")
       let page = try JSONDecoder().decode(Page.self, from: bytes)
-      guard page.code == 200, let values = page.playlist else { throw CloudError.response }
+      guard page.code == 200 else { throw LoginIssue.server(page.code) }
+      guard let values = page.playlist else { throw CloudError.response }
       let added = values.filter { seen.insert($0.id).inserted }
       lists += added
       if page.more != true || added.isEmpty { return lists }

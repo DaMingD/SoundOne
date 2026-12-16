@@ -407,7 +407,7 @@ struct FollowedArtistsView: View {
   if c.loading.contains(kind) || !c.loaded.contains(kind) && !c.failed.contains(kind) {
     ProgressView().frame(maxWidth: .infinity, minHeight: 200)
   } else if c.failed.contains(kind) {
-    ContentUnavailableView("同步失败", systemImage: "wifi.exclamationmark", description: Text("下拉重试。"))
+    ContentUnavailableView("同步失败", systemImage: "exclamationmark.triangle", description: Text(c.failures[kind] ?? "下拉重试。"))
   } else {
     ContentUnavailableView(empty, systemImage: icon)
   }

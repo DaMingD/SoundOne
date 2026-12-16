@@ -40,6 +40,30 @@ import XCTest
     XCTAssertNotNil(list.updated)
   }
 
+  func testHomeRecoversOnlyInterruptedSections() async {
+    let cloud = CloudConnection()
+    let feeds = FakeFeeds()
+    let owner = MusicAccount(platform: .cloud, userID: "7", nickname: "A", membership: nil)
+    await cloud.loadCharts(from: feeds)
+    feeds.chartError = URLError(.timedOut)
+    feeds.dailyError = LoginIssue.server(-460)
+    await cloud.loadCharts(from: feeds)
+    await cloud.loadSections(for: owner, from: feeds)
+    XCTAssertEqual(cloud.charts.count, 2)
+    XCTAssertTrue(cloud.problem?.contains("-1001") == true)
+    XCTAssertTrue(cloud.problem?.contains("-460") == true)
+    XCTAssertTrue(cloud.canRecover)
+    feeds.chartError = nil
+    await cloud.retrySections([.daily, .charts, .lists], for: owner, from: feeds)
+    XCTAssertEqual(cloud.failures, [.daily])
+    XCTAssertFalse(cloud.canRecover)
+    XCTAssertEqual(feeds.dailyCalls, 1)
+    XCTAssertEqual(feeds.listCalls, 1)
+    XCTAssertTrue(cloud.pending.isEmpty)
+    cloud.signedOut()
+    XCTAssertNil(cloud.problem)
+  }
+
   func testProfileAndChartsLoadIndependently() async {
     let model = CloudConnection()
     let feeds = FakeFeeds()
@@ -64,14 +88,24 @@ import XCTest
 
 @MainActor final class FakeFeeds: LibraryFeeds {
   var profileFails = false
+  var chartError: Error?
+  var dailyError: Error?
+  var dailyCalls = 0
+  var listCalls = 0
   func favorites(for user: Int64) async throws -> [MusicTrack] { [] }
   func playlists(for account: MusicAccount) async throws -> [CloudList] {
-    [CloudList(id: 1, name: "歌单")]
+    listCalls += 1
+    return [CloudList(id: 1, name: "歌单")]
   }
-  func dailySongs() async throws -> [MusicTrack] { [] }
+  func dailySongs() async throws -> [MusicTrack] {
+    dailyCalls += 1
+    if let dailyError { throw dailyError }
+    return []
+  }
   func recommendedLists(limit: Int) async throws -> [CloudList] { [] }
   func charts() async throws -> [CloudList] {
-    [CloudList(id: 19_723_756, name: "飙升榜"), CloudList(id: 3_778_678, name: "热歌榜")]
+    if let chartError { throw chartError }
+    return [CloudList(id: 19_723_756, name: "飙升榜"), CloudList(id: 3_778_678, name: "热歌榜")]
   }
   func profile(for user: Int64) async throws -> CloudProfile {
     if profileFails { throw URLError(.timedOut) }
@@ -378,6 +412,34 @@ extension RoundTests {
   func testSignedRequestHasOneIdentity() throws {
     let r = try CloudSongURL.eapi("/api/v1/discovery/recommend/songs", data: [:], session: ["MUSIC_U": "x", "__csrf": "y"])
     XCTAssertEqual(r.url?.host, "interface.music.163.com")
+    let agent = try XCTUnwrap(r.value(forHTTPHeaderField: "User-Agent"))
+    XCTAssertTrue(agent.hasPrefix("SoundOne/"))
+    let metadata = try XCTUnwrap(r.value(forHTTPHeaderField: "Cookie"))
+    XCTAssertTrue(metadata.contains("os=ios"))
+    XCTAssertFalse(metadata.contains("Windows"))
+    let other = try CloudSongURL.request(id: 1, level: "exhigh", session: ["MUSIC_U": "x"])
+    XCTAssertEqual(other.value(forHTTPHeaderField: "User-Agent"), agent)
+  }
+
+  func testMusicSessionSelection() throws {
+    func cookie(_ domain: String, _ name: String, _ value: String, path: String = "/") throws -> HTTPCookie {
+      try XCTUnwrap(HTTPCookie(properties: [.domain:domain, .name:name, .value:value, .path:path]))
+    }
+    let set = try [cookie(".163.com", "MUSIC_U", "parent"), cookie(".163.com", "__csrf", "old"),
+                   cookie(".music.163.com", "MUSIC_U", "current"), cookie(".music.163.com", "__csrf", "new"),
+                   cookie("other163.com", "MUSIC_U", "foreign"), cookie("music.163.com", "MUSIC_U", "limited", path: "/login")]
+    let expected = ["MUSIC_U":"current", "__csrf":"new"]
+    XCTAssertEqual(CloudBrowser.musicSession(set), expected)
+    XCTAssertEqual(CloudBrowser.musicSession(Array(set.reversed())), expected)
+    XCTAssertTrue(CloudBrowser.musicSession(Array(set.suffix(2))).isEmpty)
+    XCTAssertNil(CloudBrowser.musicSession([set[1], set[2]])["__csrf"])
+  }
+
+  func testConflictingSessionsAreRejected() throws {
+    let cookies = try ["one", "two"].map { value in
+      try XCTUnwrap(HTTPCookie(properties: [.domain:".music.163.com", .name:"MUSIC_U", .value:value, .path:"/"]))
+    }
+    XCTAssertTrue(CloudBrowser.musicSession(cookies).isEmpty)
   }
 
   /// A risk-control refusal surfaces as a readable error, not a silent fallback.
@@ -726,7 +788,11 @@ extension RoundTests {
     center.use(account: "r10a")
     try center.adopt(try silentWAV(), track: t, resource: nil)
     let song = try XCTUnwrap(OnlineCatalog.shared.songs(for: [t]).first)
-    let player = Player()
+    let suite = UUID().uuidString
+    let isolated = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { isolated.removePersistentDomain(forName: suite) }
+    let player = Player(prefs: isolated)
+    player.accountChanged()
     player.volume = 0
     player.select(song, in: [song])
     await waitFor(10) { player.streamMedia?.isLocal == true && player.position > 0.2 }
@@ -735,10 +801,301 @@ extension RoundTests {
     Player.debugResolver = { _ in PlaybackResource(url: streamed, quality: .standard, expiresAt: nil, isPreview: false) }
     center.use(account: "r10b")
     player.accountChanged()
+    XCTAssertFalse(player.playbackRequested)
+    XCTAssertNil(player.streamMedia)
+    XCTAssertEqual(player.current, .idle)
+    XCTAssertTrue(player.queue.isEmpty)
+    player.volume = 0
+    player.select(song, in: [song])
     await waitFor(10) { player.streamMedia != nil && player.streamMedia?.isLocal == false && player.position > 0.2 }
     XCTAssertEqual(player.streamMedia?.isLocal, false, "no longer reads A's file")
     XCTAssertEqual(player.current, song)
     XCTAssertTrue(player.playing)
     player.pauseIfPlaying()
+  }
+
+  // MARK: Cover network
+
+  /// Counts calls and concurrency for a fake host set.
+  private actor Probe {
+    var calls = [String]()
+    var now = 0
+    var peak = 0
+    func begin(_ host: String) { calls.append(host); now += 1; peak = max(peak, now) }
+    func end() { now -= 1 }
+  }
+
+  private func cover(_ probe: Probe, slow: Set<String> = [], failing: Set<String> = [], delay: Duration = .milliseconds(100))
+    -> @Sendable (URL) async -> Data?
+  {
+    { url in
+      let host = url.host ?? ""
+      await probe.begin(host)
+      defer { Task { await probe.end() } }
+      if failing.contains(host) { return nil }
+      try? await Task.sleep(for: slow.contains(host) ? .seconds(10) : delay)
+      return Task.isCancelled ? nil : Data(host.utf8)
+    }
+  }
+
+  private var hosts: [String] { ["p1.music.126.net", "p2.music.126.net", "p3.music.126.net", "p4.music.126.net"] }
+  private func url(_ host: String) -> URL? { URL(string: "https://\(host)/a.jpg") }
+
+  /// Ten views asking for the same cover at once cause one request.
+  func testCoverRequestsAreMerged() async {
+    let probe = Probe()
+    let net = CoverNetwork(fetch: cover(probe))
+    let results = await withTaskGroup(of: Data?.self) { group in
+      for _ in 0..<10 { group.addTask { await net.data(key: "same", hosts: self.hosts, url: self.url) } }
+      return await group.reduce(into: [Data?]()) { $0.append($1) }
+    }
+    XCTAssertEqual(results.compactMap { $0 }.count, 10)
+    let calls = await probe.calls
+    XCTAssertEqual(calls.count, 1)
+  }
+
+  /// Many different covers never exceed the global limit.
+  func testCoverConcurrencyIsCapped() async {
+    let probe = Probe()
+    let net = CoverNetwork(limit: 3, hedgeDelay: .seconds(5), fetch: cover(probe))
+    await withTaskGroup(of: Void.self) { group in
+      for i in 0..<20 { group.addTask { _ = await net.data(key: "k\(i)", hosts: self.hosts, url: self.url) } }
+    }
+    let peak = await probe.peak
+    let calls = await probe.calls
+    XCTAssertLessThanOrEqual(peak, 3)
+    XCTAssertEqual(calls.count, 20, "one request per cover when hosts answer in time")
+  }
+
+  /// A slow host brings in one more host after the delay, not all of them at once,
+  /// and the host that answered is tried first next time.
+  func testCoverFallbackIsStaggeredAndLearns() async {
+    let probe = Probe()
+    let net = CoverNetwork(hedgeDelay: .milliseconds(300), fetch: cover(probe, slow: ["p1.music.126.net"]))
+    let clock = ContinuousClock()
+    let start = clock.now
+    let data = await net.data(key: "a", hosts: hosts, url: url)
+    let took = start.duration(to: clock.now)
+    XCTAssertEqual(data.map { String(decoding: $0, as: UTF8.self) }, "p2.music.126.net")
+    XCTAssertLessThan(took, .seconds(2), "did not wait for the slow host")
+    let calls = await probe.calls
+    XCTAssertEqual(calls, ["p1.music.126.net", "p2.music.126.net"], "staggered, not six at once")
+    let preferred = await net.preferred
+    XCTAssertEqual(preferred, "p2.music.126.net")
+    _ = await net.data(key: "b", hosts: hosts, url: url)
+    let after = await probe.calls
+    XCTAssertEqual(after.last, "p2.music.126.net", "learned host goes first")
+    XCTAssertEqual(after.count, 3)
+  }
+
+  /// A host that fails outright is skipped at once, and every host failing ends with nil.
+  func testCoverFailingHostsMoveOnAndEnd() async {
+    let probe = Probe()
+    let net = CoverNetwork(hedgeDelay: .seconds(5), fetch: cover(probe, failing: ["p1.music.126.net", "p2.music.126.net"]))
+    let data = await net.data(key: "a", hosts: hosts, url: url)
+    XCTAssertEqual(data.map { String(decoding: $0, as: UTF8.self) }, "p3.music.126.net")
+    let none = CoverNetwork(hedgeDelay: .seconds(5), fetch: cover(Probe(), failing: Set(hosts)))
+    let empty = await none.data(key: "x", hosts: hosts, url: url)
+    XCTAssertNil(empty)
+  }
+}
+
+extension RoundTests {
+  func testCloudDiskMixedUploadRows() throws {
+    let data = Data(#"""
+    {"code":200,"size":12345678912,"maxSize":"549755813888","count":"6","hasMore":1,
+     "data":[{"simpleSong":{"id":12,"name":"原曲","ar":[{"name":"歌手"}],"al":{"name":"专辑"}}},
+             {"songId":"34","songName":"我的歌","artist":"我","simpleSong":null},
+             {"simpleSong":{"id":"56","name":"录音","ar":[{"name":null}],"dt":"30000"}},
+             {"songId":78,"fileName":"Demo.mp3"},null]}
+    """#.utf8)
+    let page = try JSONDecoder().decode(CloudDiskPage.self, from: data)
+    XCTAssertEqual(page.used, 12345678912)
+    XCTAssertEqual(page.capacity, 549755813888)
+    XCTAssertEqual(page.tracks.map(\.title), ["原曲", "我的歌", "录音", "Demo.mp3"])
+    XCTAssertEqual(page.tracks[0].artist, "歌手")
+    XCTAssertEqual(page.tracks[2].durationMS, 30000)
+    var pager = Pager<MusicTrack>()
+    pager.absorb(page.tracks, serverHasMore: try XCTUnwrap(page.hasMore), rawCount: page.rawCount)
+    XCTAssertEqual(pager.cursor, 5)
+    XCTAssertTrue(pager.more)
+  }
+
+  func testCloudDiskEmptyAndInvalid() throws {
+    let data = Data(#"{"data":[],"size":"0","maxSize":123,"hasMore":false}"#.utf8)
+    let empty = try JSONDecoder().decode(CloudDiskPage.self, from: data)
+    XCTAssertEqual(empty.capacity, 123)
+    XCTAssertEqual(empty.hasMore, false)
+    XCTAssertThrowsError(try JSONDecoder().decode(CloudDiskPage.self, from: Data("{}".utf8)))
+  }
+}
+
+@MainActor private final class HomeFixture: LibraryFeeds {
+  var error: Error?
+  var picksCalls = 0
+  var chartCalls = 0
+  var chartError: Error?
+  var listID: Int64 = 321
+  var delay = Duration.zero
+  let track = MusicTrack(id: TrackID(platform: .cloud, origin: .online, rawID: "801347"),
+                         title: "离线测试", artist: "测试", album: nil, artwork: nil, durationMS: 2000, isrc: nil)
+  func favorites(for user: Int64) async throws -> [MusicTrack] { try await dailySongs() }
+  func dailySongs() async throws -> [MusicTrack] {
+    if let error { throw error }
+    return [track]
+  }
+  func playlists(for account: MusicAccount) async throws -> [CloudList] { [] }
+  func recommendedLists(limit: Int) async throws -> [CloudList] {
+    picksCalls += 1
+    try? await Task.sleep(for: delay)
+    if let error { throw error }
+    return [CloudList(id: listID, name: "上次推荐")]
+  }
+  func charts() async throws -> [CloudList] {
+    chartCalls += 1
+    if let error = chartError ?? error { throw error }
+    return [CloudList(id: 234, name: "上次榜单")]
+  }
+}
+
+extension RoundTests {
+  func testHomeSnapshotSurvivesFailureAndSeparatesOwners() async {
+    let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let feeds = HomeFixture()
+    let owner = MusicAccount(platform: .cloud, userID: "935", nickname: "A", membership: nil)
+    let first = CloudConnection(cacheRoot: root)
+    await first.loadSections(for: owner, from: feeds)
+    await first.loadCharts(from: feeds)
+    let next = CloudConnection(cacheRoot: root)
+    feeds.error = URLError(.timedOut)
+    await next.loadSections(for: owner, from: feeds)
+    await next.loadCharts(from: feeds)
+    XCTAssertEqual(next.daily, first.daily)
+    XCTAssertEqual(next.liked, first.liked)
+    XCTAssertEqual(next.charts.first?.id, 234)
+    XCTAssertEqual(next.recommended.first?.id, 321)
+    XCTAssertTrue(next.cacheLabel?.contains("每日推荐") == true)
+    XCTAssertTrue(next.cacheLabel?.contains("排行榜") == true)
+    let second = MusicAccount(platform: .cloud, userID: "936", nickname: "B", membership: nil)
+    await next.loadSections(for: second, from: feeds)
+    XCTAssertTrue(next.daily.isEmpty && next.liked.isEmpty && next.charts.isEmpty && next.recommended.isEmpty)
+    XCTAssertNil(next.cacheLabel)
+    await next.loadSections(for: owner, from: feeds)
+    XCTAssertFalse(next.daily.isEmpty)
+    next.signedOut()
+    XCTAssertTrue(next.daily.isEmpty && next.charts.isEmpty && next.recommended.isEmpty && next.liked.isEmpty)
+    XCTAssertNil(next.cacheLabel)
+  }
+
+  func testConcurrentRefreshSharesWorkAndSignOutDropsLateReply() async {
+    let feeds = HomeFixture()
+    feeds.delay = .milliseconds(100)
+    let model = CloudConnection(feeds: feeds)
+    async let a: Void = model.refresh()
+    async let b: Void = model.refresh()
+    _ = await (a, b)
+    XCTAssertEqual(feeds.picksCalls, 1)
+    XCTAssertEqual(model.recommended.first?.id, 321)
+    let pending = Task { await model.refresh() }
+    while feeds.picksCalls < 2 { await Task.yield() }
+    model.signedOut()
+    await pending.value
+    XCTAssertTrue(model.recommended.isEmpty && model.charts.isEmpty && model.pending.isEmpty)
+  }
+
+  func testRefusalAndLoginAreNeverNetworkRetries() async {
+    for (code, word) in [(301, "重新登录"), (-461, "拒绝"), (429, "拒绝")] {
+      let feeds = HomeFixture()
+      feeds.error = LoginIssue.server(code)
+      let model = CloudConnection(feeds: feeds)
+      await model.refresh()
+      XCTAssertTrue(model.problem?.contains(word) == true)
+      XCTAssertFalse(model.canRecover)
+      XCTAssertThrowsError(try model.service.check(Data("{\"code\":\(code)}".utf8))) { error in
+        XCTAssertEqual(PlaybackErrors.classify(error).1, code)
+      }
+    }
+  }
+}
+
+extension RoundTests {
+  func testHomeNetworkChangeAfterExhaustedRetryCoalescesAndSkipsRefusal() async throws {
+    let network = NetworkMonitor(monitoring: false)
+    let feeds = HomeFixture()
+    let model = CloudConnection(feeds: feeds, network: network, recoveryInterval: .milliseconds(700))
+    network.onRestore = { [weak model] in model?.pathRestored() }
+    network.update(.wifi)
+    feeds.error = URLError(.timedOut)
+    feeds.chartError = LoginIssue.server(-460)
+    await model.refresh()
+    model.recoverIfNeeded()
+    await waitFor(2) { feeds.picksCalls == 2 && model.pending.isEmpty }
+    XCTAssertEqual(feeds.picksCalls, 2)
+    XCTAssertFalse(model.canRecover)
+    model.recoverIfNeeded()
+    network.update(.wifi, constrained: true)
+    XCTAssertFalse(model.canRecover)
+    feeds.error = nil
+    network.update(.offline)
+    network.update(.wifi)
+    network.update(.cellular, expensive: true)
+    network.update(.wifi)
+    try await Task.sleep(for: .milliseconds(420))
+    XCTAssertEqual(feeds.picksCalls, 2)
+    await waitFor(2) { model.recommended.first?.id == 321 }
+    XCTAssertEqual(feeds.picksCalls, 3)
+    XCTAssertEqual(feeds.chartCalls, 1)
+    XCTAssertEqual(model.failures, [.charts])
+    XCTAssertFalse(model.canRecover)
+    XCTAssertTrue(model.problem?.contains("-460") == true)
+  }
+
+  func testHomePathChangeDuringRequestIsRememberedWithoutRetryingExpiredLogin() async {
+    let network = NetworkMonitor(monitoring: false)
+    let feeds = HomeFixture()
+    let model = CloudConnection(feeds: feeds, network: network, recoveryInterval: .milliseconds(100))
+    network.onRestore = { [weak model] in model?.pathRestored() }
+    network.update(.wifi)
+    feeds.delay = .milliseconds(180)
+    feeds.chartError = LoginIssue.http(401)
+    feeds.error = URLError(.networkConnectionLost)
+    let initial = Task { await model.refresh() }
+    await waitFor(2) { feeds.picksCalls == 1 }
+    network.update(.cellular)
+    await initial.value
+    feeds.error = nil
+    await waitFor(2) { !model.recommended.isEmpty }
+    XCTAssertEqual(feeds.picksCalls, 2)
+    XCTAssertEqual(feeds.chartCalls, 1)
+    XCTAssertEqual(model.failures, [.charts])
+    XCTAssertTrue(model.problem?.contains("重新登录") == true)
+  }
+
+  func testHomeCacheFIFOAndReadAfterSignOut() async throws {
+    let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let owner = MusicAccount(platform: .cloud, userID: "201", nickname: "A", membership: nil)
+    let feeds = HomeFixture()
+    let first = CloudConnection(cacheRoot: root)
+    await first.loadSections(for: owner, from: feeds)
+    feeds.listID = 900
+    await first.loadSections(for: owner, from: feeds)
+    first.signedOut()
+    feeds.error = URLError(.timedOut)
+    let latest = CloudConnection(cacheRoot: root)
+    await latest.loadSections(for: owner, from: feeds)
+    XCTAssertEqual(latest.recommended.first?.id, 900)
+    let cold = CloudConnection(cacheRoot: root)
+    CloudConnection.cacheQueue.suspend()
+    let pending = Task { await cold.loadSections(for: owner, from: feeds) }
+    await Task.yield()
+    try? await Task.sleep(for: .milliseconds(50))
+    cold.signedOut()
+    CloudConnection.cacheQueue.resume()
+    await pending.value
+    XCTAssertTrue(cold.recommended.isEmpty && cold.daily.isEmpty && cold.liked.isEmpty)
+    XCTAssertNil(cold.cacheLabel)
+    XCTAssertTrue(cold.pending.isEmpty)
   }
 }

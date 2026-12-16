@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import CryptoKit
 
 @MainActor protocol LibraryFeeds {
   func favorites(for user: Int64) async throws -> [MusicTrack]
@@ -43,6 +44,128 @@ extension CloudService: LibraryFeeds {
 /// section never blocks signing in or any other section.
 @MainActor @Observable final class CloudConnection {
   @ObservationIgnored let service = CloudService()
+  @ObservationIgnored private let cacheRoot: URL?
+  @ObservationIgnored private let feedsOverride: (any LibraryFeeds)?
+  @ObservationIgnored private var cacheFolder: URL?
+  private var timestamps: [Section: Date] = [:]
+  private var cached: Set<Section> = []
+
+  private let network: NetworkMonitor
+  private let recoveryInterval: Duration
+  init(cacheRoot: URL? = nil, feeds: (any LibraryFeeds)? = nil,
+       network: NetworkMonitor? = nil, recoveryInterval: Duration = .seconds(5)) {
+    self.network = network ?? .shared
+    self.recoveryInterval = recoveryInterval
+    self.cacheRoot = cacheRoot
+    self.feedsOverride = feeds
+  }
+
+  // Enqueue writes synchronously in publication order. A later read (also after re-login)
+  // runs behind all earlier writes, including writes made by a previous model.
+  nonisolated static let cacheQueue = DispatchQueue(label: "dev.daming.MusicStudio.home", qos: .utility)
+  @ObservationIgnored private var cacheGeneration = 0
+  private struct Snapshot: Codable, Sendable {
+    var date = Date()
+    var tracks: [MusicTrack] = []
+    var lists: [CloudList] = []
+    var reasons: [Int: String] = [:]
+  }
+
+  var cacheLabel: String? {
+    let stale = cached.union(failures)
+    let labels = [Section.daily, .picks, .charts, .likes].compactMap { section -> String? in
+      guard stale.contains(section), let date = timestamps[section] else { return nil }
+      return section.rawValue + " " + date.formatted(.dateTime.month().day().hour().minute())
+    }
+    return labels.isEmpty ? nil : "上次更新 · " + labels.joined(separator: "，")
+  }
+
+  // Bind offline reads to the saved Keychain session, without copying it into the cache.
+  private func folder(for owner: String?) -> URL? {
+    guard let cacheRoot else { return nil }
+    func digest(_ data: Data) -> String {
+      SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+    let key = (try? accounts?.savedCloudSession()).map { digest($0) }
+    if let owner {
+      let folder = digest(Data(owner.utf8))
+      if let key { accounts?.bindCache(folder, to: key) }
+      return cacheRoot.appendingPathComponent(folder)
+    }
+    guard let key, let saved = accounts?.boundCache(for: key),
+          saved.count == 64, saved.allSatisfy(\.isHexDigit) else { return nil }
+    return cacheRoot.appendingPathComponent(saved)
+  }
+
+  private func discardOfflineCache() {
+    guard cacheFolder != nil, loadedUser == nil else { return }
+    cacheFolder = nil
+    timestamps = [:]
+    cached = []
+    daily = []
+    dailyDate = nil
+    dailyReasons = [:]
+    liked = []
+    likedLoaded = false
+    recommended = []
+    charts = []
+  }
+
+  private func readCache(_ folder: URL?) async {
+    guard let folder, folder != cacheFolder else { return }
+    cacheFolder = folder
+    let token = cacheGeneration
+    let snapshots: [(Section, Snapshot)] = await withCheckedContinuation { continuation in
+      Self.cacheQueue.async {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        let values = [Section.daily, .picks, .charts, .likes].compactMap { section -> (Section, Snapshot)? in
+          guard let data = try? Data(contentsOf: folder.appendingPathComponent(section.rawValue)),
+                let value = try? JSONDecoder().decode(Snapshot.self, from: data) else { return nil }
+          return (section, value)
+        }
+        continuation.resume(returning: values)
+      }
+    }
+    guard !Task.isCancelled, token == cacheGeneration, cacheFolder == folder else { return }
+    for (section, value) in snapshots where timestamps[section] == nil {
+      switch section {
+      case .daily:
+        daily = OnlineCatalog.shared.songs(for: value.tracks)
+        dailyReasons = value.reasons
+        dailyDate = value.date
+      case .likes:
+        liked = OnlineCatalog.shared.songs(for: value.tracks)
+        likedLoaded = true
+        if account != nil { onLikes?(Set(liked.map(\.id))) }
+      case .picks: recommended = value.lists
+      case .charts: charts = value.lists
+      default: continue
+      }
+      cached.insert(section)
+      timestamps[section] = value.date
+    }
+  }
+
+  private func persist(_ section: Section, _ value: Snapshot) {
+    cached.remove(section)
+    timestamps[section] = value.date
+    guard let cacheFolder else { return }
+    Self.cacheQueue.async {
+      dispatchPrecondition(condition: .notOnQueue(.main))
+      do {
+        try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        let bytes = try JSONEncoder().encode(value)
+        try bytes.write(to: cacheFolder.appendingPathComponent(section.rawValue),
+                        options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+      } catch {
+        let code = (error as NSError).code
+        Task { @MainActor in
+          PlaybackDiagnostics.shared.record(song: "-", stage: .cache, .storage, code: code)
+        }
+      }
+    }
+  }
+
   /// Saved albums, followed artists and MVs, with optimistic collect toggles.
   let collections = CloudCollections()
   @ObservationIgnored private weak var accounts: MusicAccounts?
@@ -66,93 +189,225 @@ extension CloudService: LibraryFeeds {
   /// NetEase's charts with real covers, shared by 主页 and 新发现.
   private(set) var charts = [CloudList]()
   private(set) var syncedAt: Date?
-  enum Section: String {
+  enum Section: String, Sendable {
     case likes = "我喜欢", lists = "个人歌单", daily = "每日推荐", picks = "推荐歌单"
     case charts = "排行榜", profile = "账号资料"
   }
   private(set) var pending: Set<Section> = []
   var dailyLoading: Bool { pending.contains(.daily) }
   var dailyFailed: Bool { failures.contains(.daily) }
+  var shouldRefreshDaily: Bool {
+    account != nil && dailyDate != nil && Self.dailyStale(dailyDate) && !dailyLoading
+      && !dailyFailed && terminal.isEmpty && loading == nil
+  }
   private var issue: String?
+  private var errors: [Section: String] = [:]
+  private var interrupted: Set<Section> = []
+  @ObservationIgnored private var retryTask: Task<Void, Never>?
+  @ObservationIgnored private var revision = 0
+  private var restoreError: Error?
+  private var recoveryUsed = false
+  private var pathPending = false
+  private var nextRecovery: ContinuousClock.Instant?
+  private var restoreRevision = 0
+  private var sessionReady = false
+  var onOwner: ((String?) -> Void)?
+  var canRecover: Bool {
+    !recoveryUsed && loading == nil && (!interrupted.isEmpty || restoreError.map { PlaybackErrors.classify($0).0 == .network } == true)
+  }
+
   var problem: String? {
     if let issue { return issue }
     let shown = failures.filter { $0 != .profile }
-    return shown.isEmpty ? nil : shown.map(\.rawValue).joined(separator: "、") + "未能更新，请下拉重试。"
+    guard !shown.isEmpty else { return nil }
+    let causes = Set(shown.compactMap { errors[$0] }).sorted().joined(separator: "、")
+    if shown.contains(where: { terminal.contains($0) }) { return causes }
+    return causes + "，" + (shown.count >= 4 ? "部分内容" : shown.map(\.rawValue).joined(separator: "、")) + "未更新，请下拉重试。"
+
   }
   var onLikes: ((Set<Int>) -> Void)?
 
+  private var terminal: Set<Section> = []
   func attach(_ accounts: MusicAccounts) {
     self.accounts = accounts
-    service.ensureSession = { [weak self] in await self?.restore() }
+    service.ensureSession = { [weak self] in
+      guard let self else { throw CancellationError() }
+      if !self.sessionReady && (self.restoring || self.restoreError == nil) { await self.restore() }
+      try Task.checkCancellation()
+      if let error = self.restoreError { throw error }
+      guard self.sessionReady else { throw CancellationError() }
+    }
   }
 
-  /// Restores the saved sign-in once; concurrent callers wait for the same attempt.
-  /// Gives up after 20 seconds so nothing waits on a stuck web view.
-  func restore() async {
+  func connected(_ browser: CloudBrowser) {
+    guard let owner = accounts?.verified[.cloud] else { return }
+    clearSession()
+    service.browser = browser
+    sessionReady = true
+    account = owner
+    onOwner?(owner.userID)
+    Task { await refresh() }
+  }
+
+  /// Only publish the candidate browser after validation and the account revision check.
+  func restore(using verifier: (any AuthorizedMusicService)? = nil) async {
     if let restoreTask { return await restoreTask.value }
-    guard let accounts else { return }
-    if let verified = accounts.verified[.cloud], service.browser != nil {
-      account = verified
+    guard let accounts, !sessionReady else { return }
+    if let restoreError, PlaybackErrors.classify(restoreError).0 == .login {
+      issue = PlaybackErrors.message(restoreError)
       return
     }
+    let token = restoreRevision
     restoring = true
-    let task = Task { [service] in
-      defer {
-        self.account = accounts.verified[.cloud]
-        self.restoring = false
-      }
-      let attempt = Task { try await accounts.restore(using: service) }
-      let watchdog = Task {
-        try await Task.sleep(for: .seconds(20))
-        attempt.cancel()
-      }
-      defer { watchdog.cancel() }
-      do { try await attempt.value } catch ServiceError.invalidSession {
-        service.browser = nil
-        self.issue = "网易云登录已过期，请重新登录。"
-      } catch ServiceError.superseded {
-        return
-      } catch is CancellationError {
-        self.issue = "恢复网易云登录超时，请下拉重试或重新登录。"
+    let task = Task {
+      let candidate = CloudService()
+      do {
+        try await CloudDeadline.run(.seconds(20)) { try await accounts.restore(using: verifier ?? candidate) }
+        guard !Task.isCancelled, token == restoreRevision else { return }
+        service.browser = candidate.browser
+        account = accounts.verified[.cloud]
+        if account == nil { discardOfflineCache() }
+        sessionReady = true
+        restoreError = nil
+        issue = nil
+        onOwner?(account?.userID)
       } catch {
-        self.issue = "暂时无法恢复网易云登录，请下拉重试。"
+        guard !Task.isCancelled, token == restoreRevision else { return }
+        if case ServiceError.superseded = error { restoreError = CancellationError(); return }
+        restoreError = error
+        let (kind, code) = PlaybackErrors.classify(error)
+        PlaybackDiagnostics.shared.record(song: "-", stage: .restore, kind, code: code)
+        if kind == .login { discardOfflineCache() }
+        else if kind != .cancelled { await readCache(folder(for: nil)) }
+        guard !Task.isCancelled, token == restoreRevision else { return }
+        issue = "恢复网易云登录失败，" + PlaybackErrors.message(error)
       }
     }
     restoreTask = task
     await task.value
+    guard token == restoreRevision else { return }
+    restoring = false
     restoreTask = nil
   }
 
   /// Reloads everything for the current account. Public picks load without one.
   func refresh() async {
-    loading?.cancel()
+    if let loading { return await loading.value }
+    recoveryUsed = false
+    pathPending = false
+    terminal = []
+    revision += 1
+    let version = revision
+    retryTask?.cancel()
+    failures = []
+    errors = [:]
+    interrupted = []
+    pending = []
     let task = Task { await load() }
     loading = task
     await task.value
+    guard revision == version else { return }
+    loading = nil
+    scheduleRecovery()
+  }
+
+  // A real path change grants one new attempt. Keep at most one event during a refresh.
+  func pathRestored() {
+    pathPending = true
+    if loading == nil { scheduleRecovery() }
+  }
+
+  private func scheduleRecovery() {
+    let changed = pathPending
+    pathPending = false
+    if changed { recoveryUsed = false }
+    guard canRecover else { return }
+    retryTask?.cancel()
+    let version = revision
+    let earliest = ContinuousClock.now.advanced(by: changed ? .milliseconds(350) : .seconds(4))
+    let deadline = max(earliest, nextRecovery ?? earliest)
+    retryTask = Task { [weak self] in
+      do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+      guard let self, !Task.isCancelled, version == self.revision else { return }
+      self.recoverIfNeeded()
+    }
+  }
+
+  // The ordinary timer / foreground share a single retry budget until the next path change.
+  func recoverIfNeeded() {
+    guard canRecover, network.connected else { return }
+    let now = ContinuousClock.now
+    guard nextRecovery.map({ now >= $0 }) ?? true else { return }
+    retryTask?.cancel()
+    nextRecovery = now.advanced(by: recoveryInterval)
+    recoveryUsed = true
+    let version = revision
+    let sections = interrupted
+    let task = Task {
+      guard version == revision, !Task.isCancelled else { return }
+      if restoreError != nil { await load() }
+      else { await retrySections(sections, for: account, from: feedsOverride ?? service) }
+      if version == revision {
+        loading = nil
+        if pathPending { scheduleRecovery() }
+      }
+    }
+    loading = task
+  }
+
+  func retrySections(_ sections: Set<Section>, for owner: MusicAccount?, from feeds: any LibraryFeeds) async {
+    guard !Task.isCancelled, loadedUser == owner?.userID else { return }
+    let retry = sections.intersection(interrupted).subtracting(terminal)
+    guard !retry.isEmpty else { return }
+    pending.formUnion(retry)
+    async let charts: Void = retry.contains(.charts) ? loadCharts(from: feeds) : ()
+    await loadSections(for: owner, from: feeds, only: retry)
+    await charts
   }
 
   private var loadedUser: String?
   private(set) var failures: [Section] = []
 
   private func load() async {
-    issue = nil
-    // Charts are public: start them before the sign-in check.
-    async let charts: Void = loadCharts(from: service)
-    await restore()
     guard !Task.isCancelled else { return }
-    await loadSections(for: account, from: service)
+    issue = nil
+    await restore()
+    guard !Task.isCancelled, restoreError == nil else { return }
+    let feeds = feedsOverride ?? service
+    guard await selectOwner(account) else { return }
+    async let charts: Void = loadCharts(from: feeds)
+    await fetchSections(for: account, from: feeds, only: nil)
     await charts
   }
 
   func loadCharts(from feeds: any LibraryFeeds) async {
+    guard !Task.isCancelled else { return }
     pending.insert(.charts)
-    await update(.charts) { try await feeds.charts() } apply: { self.charts = $0 }
+    await update(.charts) { try await feeds.charts() } apply: { self.charts = $0; self.persist(.charts, Snapshot(lists: $0)) }
   }
 
   // Each section publishes as soon as it finishes. Keep prior values only for the same user.
-  func loadSections(for owner: MusicAccount?, from feeds: any LibraryFeeds) async {
+  func loadSections(for owner: MusicAccount?, from feeds: any LibraryFeeds, only: Set<Section>? = nil) async {
+    guard !Task.isCancelled else { return }
+    guard await selectOwner(owner) else { return }
+    await fetchSections(for: owner, from: feeds, only: only)
+  }
+
+  private func selectOwner(_ owner: MusicAccount?) async -> Bool {
     if loadedUser != owner?.userID {
-      if loadedUser != nil { onLikes?([]) }
+      cacheGeneration += 1
+      discardOfflineCache()
+      cacheFolder = nil
+      timestamps = [:]
+      cached = []
+      if loadedUser != nil {
+        charts = []
+        failures = []
+        errors = [:]
+        interrupted = []
+        terminal = []
+      }
+      dailyReasons = [:]
       liked = []
       likedLoaded = false
       lists = []
@@ -164,13 +419,21 @@ extension CloudService: LibraryFeeds {
       syncedAt = nil
       collections.reset()
       loadedUser = owner?.userID
+      let generation = cacheGeneration
+      if let owner { await readCache(folder(for: owner.userID)) }
+      guard generation == cacheGeneration else { return false }
     }
-    failures = []
-    let keep = pending.intersection([.charts])
-    pending = keep.union(owner.flatMap { Int64($0.userID) } == nil ? [.picks] : [.likes, .lists, .daily, .picks, .profile])
+    return !Task.isCancelled && loadedUser == owner?.userID
+  }
+
+  private func fetchSections(for owner: MusicAccount?, from feeds: any LibraryFeeds, only: Set<Section>?) async {
+    if only == nil {
+      pending = pending.intersection([.charts]).union(owner.flatMap { Int64($0.userID) } == nil ? [.picks] : [.likes, .lists, .daily, .picks, .profile])
+    }
+    let version = revision
     async let picks: Void = update(.picks) {
       try await feeds.recommendedLists(limit: 12)
-    } apply: { self.recommended = $0 }
+    } apply: { self.recommended = $0; self.persist(.picks, Snapshot(lists: $0)) }
     if let owner, let user = Int64(owner.userID) {
       async let about: Void = update(.profile) {
         try await feeds.profile(for: user)
@@ -180,6 +443,7 @@ extension CloudService: LibraryFeeds {
       } apply: { tracks in
         self.liked = OnlineCatalog.shared.songs(for: tracks)
         self.likedLoaded = true
+        self.persist(.likes, Snapshot(tracks: tracks))
         self.onLikes?(Set(self.liked.map(\.id)))
       }
       async let mine: Void = update(.lists) {
@@ -199,28 +463,45 @@ extension CloudService: LibraryFeeds {
           if let id = song.remote?.id, let r = picks.reasons[id] { reasons[song.id] = r }
         }
         self.dailyReasons = reasons
+        self.persist(.daily, Snapshot(tracks: picks.tracks, reasons: reasons))
       }
       guard !Task.isCancelled else { return }
       _ = await (likes, mine, about)
-      if !failures.contains(.likes) && !failures.contains(.lists) { syncedAt = .now }
+      guard version == revision, !Task.isCancelled, loadedUser == owner.userID else { return }
+      if only?.isDisjoint(with: [.likes, .lists]) != true,
+         !failures.contains(.likes), !failures.contains(.lists) { syncedAt = .now }
     }
     await picks
   }
 
-  private func update<T>(_ name: Section, fetch: @MainActor () async throws -> T,
+  private func update<T>(_ name: Section, fetch: @escaping @MainActor () async throws -> T,
                          apply: @MainActor (T) -> Void) async {
-    guard !Task.isCancelled else { return }
-    defer { if !Task.isCancelled { pending.remove(name) } }
+    guard !Task.isCancelled, pending.contains(name) else { return }
+    let version = revision
+    let generation = cacheGeneration
+    terminal.remove(name)
+    failures.removeAll { $0 == name }
+    interrupted.remove(name)
+    errors[name] = nil
+    defer { if !Task.isCancelled, version == revision, generation == cacheGeneration { pending.remove(name) } }
     do {
-      let result = try await fetch()
+      let result = try await CloudDeadline.run(.seconds(35), operation: fetch)
+      guard version == revision, generation == cacheGeneration else { return }
       try Task.checkCancellation()
       apply(result)
     } catch {
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled, version == revision, generation == cacheGeneration else { return }
+      let (kind, code) = PlaybackErrors.classify(error)
+      guard kind != .cancelled else { return }
       failures.append(name)
-      if case ServiceError.invalidSession = error {
-        issue = "网易云登录已过期，请重新登录。"
+      if kind == .login || kind == .refused || code == 403 {
+        terminal.insert(name)
+      } else if kind == .network || PlaybackErrors.isTransient(error) {
+        interrupted.insert(name)
       }
+      errors[name] = PlaybackErrors.message(error)
+      PlaybackDiagnostics.shared.record(song: "-", stage: PlaybackStage(rawValue: name.rawValue) ?? .library,
+                                        kind, code: code)
     }
   }
 
@@ -237,13 +518,17 @@ extension CloudService: LibraryFeeds {
   /// Swaps a daily pick NetEase should not recommend for the replacement it offers.
   func dislikeDaily(_ song: Song) async throws {
     guard let id = song.remote?.id else { return }
+    let token = restoreRevision
     let replacement = try await service.dislikeDaily(id)
+    guard token == restoreRevision else { throw CancellationError() }
     guard let i = daily.firstIndex(of: song) else { return }
     if let replacement, let next = OnlineCatalog.shared.song(for: replacement), !daily.contains(next) {
       daily[i] = next
     } else {
       daily.remove(at: i)
     }
+    dailyReasons[song.id] = nil
+    persist(.daily, Snapshot(date: dailyDate ?? .now, tracks: daily.compactMap(\.remote), reasons: dailyReasons))
   }
 
   /// Per-song generation of like requests, so a late failure never undoes a newer tap.
@@ -252,6 +537,7 @@ extension CloudService: LibraryFeeds {
   /// Likes or unlikes on NetEase, updating the list right away and rolling back on failure.
   func setLiked(_ song: Song, _ like: Bool) async -> Bool {
     guard let track = song.remote else { return false }
+    let token = restoreRevision
     let generation = (likeGeneration[song.id] ?? 0) + 1
     likeGeneration[song.id] = generation
     let index = liked.firstIndex(of: song)
@@ -262,8 +548,11 @@ extension CloudService: LibraryFeeds {
     }
     do {
       try await service.setLiked(track.id, like)
+      guard token == restoreRevision else { return false }
+      if likedLoaded { persist(.likes, Snapshot(tracks: liked.compactMap(\.remote))) }
       return true
     } catch {
+      guard token == restoreRevision else { return false }
       // Only the newest request for this song may roll back.
       guard likeGeneration[song.id] == generation else { return true }
       if like {
@@ -271,7 +560,7 @@ extension CloudService: LibraryFeeds {
       } else if !liked.contains(song) {
         liked.insert(song, at: min(index ?? 0, liked.count))
       }
-      issue = like ? "未能同步到网易云「我喜欢」。" : "未能从网易云「我喜欢」中移除。"
+      issue = PlaybackErrors.message(error)
       return false
     }
   }
@@ -280,15 +569,47 @@ extension CloudService: LibraryFeeds {
 
   /// Signs out on this device only: forgets the session and the isolated web store.
   func disconnect(_ accounts: MusicAccounts) {
-    try? accounts.disconnect(.cloud)
+    do { try accounts.disconnect(.cloud) } catch { issue = "未能退出登录，请重试"; return }
     let id = service.browser?.id
     service.browser = nil
     if let id { WKWebsiteDataStore.remove(forIdentifier: id) { _ in } }
     signedOut()
+    sessionReady = true
+    Task { await refresh() }
   }
 
   func signedOut() {
+    clearSession()
+    onOwner?(nil)
+  }
+
+  private func clearSession() {
+    cacheGeneration += 1
+    pathPending = false
+    recoveryUsed = false
+    nextRecovery = nil
+    cacheFolder = nil
+    cached = []
+    timestamps = [:]
+    restoreRevision += 1
+    restoreTask?.cancel()
+    restoreTask = nil
+    restoring = false
+    sessionReady = false
+    service.browser = nil
+    restoreError = nil
+    terminal = []
+    charts = []
+    dailyReasons = [:]
+    likeGeneration = [:]
+    revision += 1
+    retryTask?.cancel()
     loading?.cancel()
+    loading = nil
+    failures = []
+    errors = [:]
+    interrupted = []
+    issue = nil
     loadedUser = nil
     recommended = []
     account = nil
@@ -302,7 +623,6 @@ extension CloudService: LibraryFeeds {
     syncedAt = nil
     pending = []
     collections.reset()
-    onLikes?([])
   }
 }
 

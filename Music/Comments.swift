@@ -122,15 +122,9 @@ extension CloudService {
 /// Song comments, either inside an existing navigation stack or on their own.
 struct SongComments: View {
   let song: Song
-  var standalone = false
   var body: some View {
     if let raw = song.remote?.id.rawID, let id = Int64(raw) {
-      if standalone {
-        NavigationStack { CommentsView(thread: .song(id), song: song).toolbar(.hidden, for: .navigationBar) }
-          .id(id)
-      } else {
-        CommentsView(thread: .song(id), song: song).id(id)
-      }
+      CommentsView(thread: .song(id), song: song).id(id)
     } else {
       ContentUnavailableView("暂无评论", systemImage: "text.bubble")
     }
@@ -158,37 +152,66 @@ struct CommentsView: View {
   @State private var generation = 0
   private var me: Int64? { cloud.account.flatMap { Int64($0.userID) } }
 
-  var body: some View {
-    List {
-      Section {
-        Picker("排序", selection: $sort) {
-          ForEach(CommentSort.allCases, id: \.self) { Text($0.title).tag($0) }
-        }.pickerStyle(.segmented).listRowBackground(Color.clear)
-        if total > 0 {
-          Text("共 \(total.formatted()) 条评论").font(.footnote).foregroundStyle(.secondary)
-            .listRowBackground(Color.clear).accessibilityIdentifier("commentTotal")
-        }
-      }
-      ForEach(comments) { comment in
-        CommentRow(comment: comment, thread: thread, song: song, mine: comment.user?.userId == me,
-                   signedIn: cloud.account != nil, reply: { replyTo = comment }, delete: { deleting = comment },
-                   liked: { update($0) })
-          .listRowBackground(Color.clear)
-      }
-      if let failure {
-        VStack(spacing: 8) {
-          Label(failure, systemImage: "exclamationmark.circle").font(.footnote)
-          Button("重试") { load() }.buttonStyle(.bordered)
-        }.frame(maxWidth: .infinity).listRowBackground(Color.clear)
-      } else if more {
-        ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear).onAppear { load() }
-      } else if comments.isEmpty {
-        ContentUnavailableView("暂无评论", systemImage: "text.bubble").listRowBackground(Color.clear)
+  private enum Detail: Identifiable {
+    case profile(Int64, String), replies(ThreadComment)
+    var id: String {
+      switch self {
+      case .profile(let uid, _): "user-\(uid)"
+      case .replies(let comment): "thread-\(comment.id)"
       }
     }
-    .listStyle(.plain).scrollContentBackground(.hidden)
-    .safeAreaInset(edge: .bottom) { composer }
-    .onChange(of: sort) { reset() }
+  }
+  @State private var detail: Detail?
+  @FocusState private var composing: Bool
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack {
+        Text(total > 0 ? "\(total.formatted()) 条评论" : "评论")
+          .font(.subheadline.bold()).accessibilityIdentifier("commentTotal")
+        Spacer(minLength: 8)
+        Picker("排序", selection: $sort) {
+          ForEach(CommentSort.allCases, id: \.self) { Text($0.title).tag($0) }
+        }.pickerStyle(.segmented).frame(maxWidth: 144)
+      }.padding(.horizontal, 16).padding(.vertical, 7)
+      List {
+        ForEach(comments) { comment in
+          CommentRow(comment: comment, thread: thread, song: song, mine: me != nil && comment.user?.userId == me,
+                     signedIn: cloud.account != nil, reply: { replyTo = comment; composing = true }, delete: { deleting = comment },
+                     liked: { update($0) }, openUser: { detail = .profile($0, $1) },
+                     openReplies: { detail = .replies(comment) })
+            .listRowBackground(Color.clear)
+        }
+        if let failure {
+          VStack(spacing: 8) {
+            Label(failure, systemImage: "exclamationmark.circle").font(.footnote)
+            Button("重试") { load() }.buttonStyle(.bordered)
+          }.frame(maxWidth: .infinity).listRowBackground(Color.clear)
+        } else if more {
+          ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear).id(page).onAppear { load() }
+        } else if comments.isEmpty {
+          ContentUnavailableView("暂无评论", systemImage: "text.bubble").listRowBackground(Color.clear)
+        }
+      }
+      .listStyle(.plain).scrollContentBackground(.hidden)
+      .scrollDismissesKeyboard(.interactively)
+      composer
+    }
+    .sheet(item: $detail) { destination in
+      NavigationStack {
+        Group {
+          switch destination {
+          case .profile(let id, let name): UserPage(userID: id, name: name)
+          case .replies(let parent): FloorView(thread: thread, parent: parent)
+          }
+        }.toolbar {
+          ToolbarItem(placement: .cancellationAction) {
+            Button("关闭", systemImage: "xmark") { detail = nil }
+          }
+        }
+      }.presentationDragIndicator(.visible)
+    }
+    .onChange(of: sort) { reset(); load() }
     .confirmationDialog("删除这条评论？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
       Button("删除", role: .destructive) { if let deleting { remove(deleting) } }
     }
@@ -206,7 +229,7 @@ struct CommentsView: View {
         }
         HStack {
           TextField("写评论…", text: $draft, axis: .vertical).lineLimit(1...4).textFieldStyle(.plain)
-            .accessibilityIdentifier("commentField")
+            .focused($composing).accessibilityIdentifier("commentField")
           Button("发送", systemImage: "paperplane.fill") { send() }.labelStyle(.iconOnly)
             .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || sending)
         }
@@ -218,6 +241,7 @@ struct CommentsView: View {
   private func reset() {
     generation += 1
     comments = []
+    total = 0
     page = 1
     cursor = nil
     more = true
@@ -236,12 +260,13 @@ struct CommentsView: View {
         let next = try await player.cloud.service.comments(thread, sort: sort, page: page, cursor: cursor)
         guard ticket == generation else { return }
         var seen = Set(comments.map(\.id))
-        comments += next.comments.filter { seen.insert($0.id).inserted }
+        let fresh = next.comments.filter { seen.insert($0.id).inserted }
+        comments += fresh
         total = max(total, next.total)
         self.page = page + 1
         self.cursor = next.cursor
         // Stop rather than spin when the server keeps saying "more" with nothing in it.
-        more = next.more && !next.comments.isEmpty
+        more = next.more && !fresh.isEmpty
       } catch {
         guard ticket == generation else { return }
         failure = StreamDeck.describe(error)
@@ -296,15 +321,17 @@ private struct CommentRow: View {
   let reply: () -> Void
   let delete: () -> Void
   let liked: (ThreadComment) -> Void
+  let openUser: (Int64, String) -> Void
+  let openReplies: () -> Void
   @Environment(Player.self) private var player
   @State private var busy = false
   var body: some View {
     HStack(alignment: .top, spacing: 10) {
-      avatar
+      avatar.frame(width: 34, height: 34)
       VStack(alignment: .leading, spacing: 5) {
         HStack(alignment: .firstTextBaseline) {
           VStack(alignment: .leading, spacing: 1) {
-            Text(comment.user?.nickname ?? "网易云用户").font(.caption.bold()).foregroundStyle(.secondary)
+            Text(comment.user?.nickname ?? "网易云用户").font(.subheadline.weight(.medium)).lineLimit(1)
             HStack(spacing: 6) {
               if let date = comment.date { Text(date, format: .relative(presentation: .named)) }
               if let place = comment.ipLocation?.location, !place.isEmpty { Text(place) }
@@ -318,7 +345,7 @@ private struct CommentRow: View {
               .font(.caption2).foregroundStyle(comment.liked == true ? Color.pink : .secondary)
           }.buttonStyle(.plain).disabled(!signedIn || busy).accessibilityIdentifier("commentLike")
         }
-        Text(comment.content ?? "").font(.subheadline).textSelection(.enabled)
+        Text(comment.content ?? "").font(.callout).lineSpacing(3).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
         if let quote = comment.beReplied?.first, let text = quote.content {
           Text("@\(quote.user?.nickname ?? "网易云用户")：\(text)").font(.caption).foregroundStyle(.secondary)
             .padding(8).frame(maxWidth: .infinity, alignment: .leading)
@@ -336,24 +363,22 @@ private struct CommentRow: View {
         }
         HStack(spacing: 14) {
           if comment.replies > 0 {
-            NavigationLink {
-              FloorView(thread: thread, parent: comment)
-            } label: {
+            Button(action: openReplies) {
               Text("\(comment.replies) 条回复").font(.caption.bold()).foregroundStyle(.pink)
-            }
+            }.buttonStyle(.plain)
           }
           if signedIn { Button("回复", action: reply).font(.caption).foregroundStyle(.secondary).buttonStyle(.plain) }
           if mine { Button("删除", role: .destructive, action: delete).font(.caption).buttonStyle(.plain) }
         }
-      }
-    }.padding(.vertical, 4).accessibilityIdentifier("comment")
+      }.frame(maxWidth: .infinity, alignment: .leading)
+    }.padding(.vertical, 6).accessibilityIdentifier("comment")
   }
 
   @ViewBuilder private var avatar: some View {
     let image = CloudCover(url: comment.user?.avatarUrl.flatMap(CloudService.cover), seed: String(comment.id), side: 34)
       .clipShape(Circle())
     if let uid = comment.user?.userId {
-      NavigationLink { UserPage(userID: uid, name: comment.user?.nickname ?? "网易云用户") } label: { image }
+      Button { openUser(uid, comment.user?.nickname ?? "网易云用户") } label: { image }
         .buttonStyle(.plain)
     } else {
       image

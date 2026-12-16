@@ -9,7 +9,7 @@ struct LyricPreview: View {
   @State private var dragStart: Double?
   var preview: Double?
   let lines: [String]
-  /// Start time of each line, from a timed source. Without it, lines share the song evenly.
+  /// Start time of each line, from a timed source. Untimed lines remain browseable.
   var times: [Double]? = nil
   /// Word timing, translation and romaji per line, aligned with `lines`.
   var rich: [LyricLine]? = nil
@@ -69,23 +69,19 @@ struct LyricPreview: View {
         let elapsed = (preview ?? player.playbackTime) + offset
         let timing = LyricTiming(
           times: times, count: lines.count, interval: interval, duration: player.duration)
-        let (index, progress, span) = timing.locate(elapsed)
-        // Finish moving as the next phrase begins. Pausing freezes this same clock.
-        let remaining = (1 - progress) * span
-        let t =
-          reduce || index == lines.count - 1 ? 0 : max(0, 1 - remaining / 0.42)
-        let blend = t * t * (3 - 2 * t)
-        let anchor = Double(index) + blend
+        let index = timing.focus(at: elapsed)
+        let anchor = Double(max(0, index))
         LyricRows(
-          lines: lines, index: index, blend: blend, pitch: pitch, fontSize: fontSize,
+          lines: lines, index: index, pitch: pitch, fontSize: fontSize,
           interval: interval, preview: preview, timing: timing, offset: offset,
           extras: extras, translation: showTranslation, romaji: showRomaji
         ) { follow(animated: true) }.equatable()
           .frame(width: geo.size.width, height: pitch * Double(lines.count), alignment: .topLeading)
           .offset(y: focus - pitch * (0.5 + (browsing ?? anchor)))
+          .animation(reduce || preview != nil || browsing != nil ? nil : .smooth(duration: 0.22), value: index)
           .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
           .contentShape(Rectangle())
-          .highPriorityGesture(browse(from: anchor, pitch: pitch))
+          .simultaneousGesture(browse(from: anchor, pitch: pitch))
       }
       .mask(
         LinearGradient(
@@ -117,7 +113,6 @@ private struct LyricRows: View, Equatable {
   @Environment(\.accessibilityReduceMotion) private var reduce
   let lines: [String]
   let index: Int
-  let blend: Double
   let pitch: CGFloat
   let fontSize: CGFloat
   let interval: Double
@@ -130,7 +125,7 @@ private struct LyricRows: View, Equatable {
   let follow: () -> Void
 
   static func == (a: Self, b: Self) -> Bool {
-    a.index == b.index && a.blend == b.blend && a.pitch == b.pitch && a.fontSize == b.fontSize
+    a.index == b.index && a.pitch == b.pitch && a.fontSize == b.fontSize
       && a.interval == b.interval && a.preview == b.preview && a.lines == b.lines
       && a.timing == b.timing && a.offset == b.offset && a.extras == b.extras
       && a.translation == b.translation && a.romaji == b.romaji
@@ -141,14 +136,15 @@ private struct LyricRows: View, Equatable {
     return parts.isEmpty ? nil : parts.joined(separator: "  ")
   }
   var body: some View {
-    let anchor = Double(index) + blend
+    let anchor = Double(max(index, 0))
     VStack(alignment: .leading, spacing: 0) {
       ForEach(lines.indices, id: \.self) { i in
         let distance = abs(Double(i) - anchor)
-        let emphasis = max(0, 1 - distance)
+        let emphasis = index < 0 ? 0.0 : max(0, 1 - distance)
         let active = i == index
         Button {
-          player.seek(max(0, timing.start(i) - offset))
+          guard let target = timing.target(i, offset: offset) else { return }
+          player.seek(target)
           follow()
         } label: {
           VStack(alignment: .leading, spacing: 3) {
@@ -169,7 +165,6 @@ private struct LyricRows: View, Equatable {
                   ?? min(1, max(0, elapsed / max(span * 0.8, span - 0.56)))
                 SungWords(text: lines[i], progress: sung, reduce: reduce)
               }
-              .opacity(1 - blend)
             }
           }
           .font(.system(size: fontSize, weight: .bold))
@@ -184,6 +179,7 @@ private struct LyricRows: View, Equatable {
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .allowsHitTesting(timing.target(i, offset: offset) != nil)
         .accessibilityLabel(lines[i] + (subtitle(i).map { "，" + $0 } ?? ""))
         .accessibilityAddTraits(active ? .isSelected : [])
       }
@@ -229,15 +225,18 @@ struct RadioLines: View {
         minimumInterval: 1 / 30,
         paused: scene != .active || !active || !player.playing || preview != nil)
     ) { _ in
-      // Follow the song's timed lyrics when it has them; otherwise spread lines evenly.
+      // Follow the same timestamps as the full-screen lyrics.
       let timing = LyricTiming(
         times: player.lyricTimes, count: words.count,
         interval: player.duration / Double(max(1, words.count)), duration: player.duration)
-      let (i, progress, _) = active ? timing.locate((preview ?? player.playbackTime) + LyricSettings.offset) : (0, 0, 0)
+      let clock = (preview ?? player.playbackTime) + LyricSettings.offset
+      let focus = active ? timing.focus(at: clock) : -1
+      let i = max(0, focus)
+      let progress = player.richLyrics.flatMap { $0.lines.indices.contains(i) ? $0.lines[i].sweep(at: clock) : nil } ?? timing.locate(clock).1
       VStack(alignment: .leading, spacing: 6) {
         Text(words[i]).foregroundStyle(.white.opacity(active ? 0.5 : 1)).overlay(
           alignment: .leading
-        ) { if active { SungWords(text: words[i], progress: progress, reduce: reduce) } }
+        ) { if focus >= 0 { SungWords(text: words[i], progress: progress, reduce: reduce) } }
         Text(i + 1 < words.count ? words[i + 1] : " ").foregroundStyle(.white.opacity(0.55))
       }.font(.title3.bold()).lineLimit(1).minimumScaleFactor(0.8).id(i).transition(.opacity)
         .animation(reduce ? nil : .easeInOut(duration: 0.22), value: i)
@@ -252,6 +251,15 @@ struct LyricTiming: Equatable {
   let duration: Double
   private var timed: [Double]? { times?.count == count && count > 0 ? times : nil }
   func start(_ i: Int) -> Double { timed?[i] ?? Double(i) * interval }
+  // Invert the display clock so the tapped line stays focused after a calibrated seek.
+  func target(_ i: Int, offset: Double = 0) -> Double? {
+    guard let timed, timed.indices.contains(i) else { return nil }
+    return max(0, timed[i] - offset)
+  }
+  func focus(at elapsed: Double) -> Int {
+    guard let timed, elapsed + 0.0005 >= timed[0] else { return -1 }
+    return locate(elapsed).0
+  }
   func span(_ i: Int) -> Double {
     guard let t = timed else { return interval }
     let end = i + 1 < t.count ? t[i + 1] : max(t[i] + 1, duration)
@@ -260,11 +268,12 @@ struct LyricTiming: Equatable {
   /// Current line, progress through it, and its length.
   func locate(_ elapsed: Double) -> (Int, Double, Double) {
     guard let t = timed else {
+      guard interval > 0, count > 0 else { return (0, 0, 1) }
       let phase = min(Double(count) - 0.0001, max(0, elapsed / interval))
       let index = Int(phase)
       return (index, phase - Double(index), interval)
     }
-    let index = max(0, (t.lastIndex { $0 <= elapsed }) ?? 0)
+    let index = max(0, (t.lastIndex { $0 <= elapsed + 0.0005 }) ?? 0)
     let length = span(index)
     return (index, min(1, max(0, (elapsed - t[index]) / length)), length)
   }
@@ -273,20 +282,9 @@ struct LyricTiming: Equatable {
 /// Parses LRC text such as `[01:02.30]歌词`, keeping lines with words, sorted by time.
 enum LRC {
   static func parse(_ raw: [String]) -> (lines: [String], times: [Double])? {
-    var rows = [(Double, String)]()
-    let tag = /\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)\]/
-    for line in raw {
-      let stamps = line.matches(of: tag)
-      guard let last = stamps.last else { continue }
-      let text = String(line[last.range.upperBound...]).trimmingCharacters(in: .whitespaces)
-      guard !text.isEmpty else { continue }
-      for stamp in stamps {
-        let seconds = Double(stamp.output.2.replacingOccurrences(of: ":", with: ".")) ?? 0
-        rows.append(((Double(stamp.output.1) ?? 0) * 60 + seconds, text))
-      }
-    }
+    var credits = [LyricCredit]()
+    let rows = RichLyrics.parseLRC(raw.joined(separator: "\n"), credits: &credits)
     guard !rows.isEmpty else { return nil }
-    rows.sort { $0.0 < $1.0 }
     return (rows.map(\.1), rows.map(\.0))
   }
 }

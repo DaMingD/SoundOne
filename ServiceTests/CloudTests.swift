@@ -158,8 +158,14 @@ extension CloudTests {
     let hot = try await service.playlist(3_778_678)
     let art = try XCTUnwrap(hot.tracks.compactMap(\.artwork).first)
     let start = Date()
-    let image = await OnlineCatalog.image(art, size: 160)
-    print("Cloud cover", art.host ?? "-", image?.size ?? .zero, Date().timeIntervalSince(start))
+    // Skip memory and disk caches: this must exercise the real network path.
+    let startedBefore = await CoverNetwork.shared.started
+    let image = await OnlineCatalog.image(art, size: 160, cached: false)
+    let startedAfter = await CoverNetwork.shared.started
+    let host = await CoverNetwork.shared.preferred
+    print("Cloud cover", art.host ?? "-", "served by", host ?? "-", image?.size ?? .zero,
+          Date().timeIntervalSince(start), "requests", startedAfter - startedBefore)
+    XCTAssertGreaterThan(startedAfter, startedBefore, "went to the network")
     XCTAssertNotNil(image)
   }
 

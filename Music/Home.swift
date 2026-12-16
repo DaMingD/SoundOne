@@ -53,11 +53,13 @@ struct Home: View {
             Label(problem, systemImage: "exclamationmark.triangle").font(.footnote)
               .foregroundStyle(.secondary).padding(.horizontal, 20)
           }
+          if let label = cloud.cacheLabel {
+            Text(label).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 20)
+          }
           DailyShelf(openHeart: openHeart)
           if !cloud.recommended.isEmpty {
-            CloudListShelf(title: "推荐歌单", lists: cloud.recommended, width: g.size.width * 0.3)
+            CloudListShelf(title: "推荐歌单", lists: cloud.recommended, width: min(174, g.size.width * 0.365))
           }
-          RecentShelf(width: g.size.width * 0.205)
           CloudListShelf(title: "排行榜", lists: charts, width: g.size.width * 0.3, shelfLimit: 4)
             .accessibilityIdentifier("homeCharts")
         }.padding(.top, 14).padding(.bottom, 28)
@@ -73,50 +75,63 @@ private struct DailyShelf: View {
   let openHeart: () -> Void
 
   var body: some View {
-    HStack(spacing: 12) {
+    VStack(spacing: 12) {
       NavigationLink {
         DailyCollection()
       } label: {
-        PickTile(title: "每日推荐", caption: cloud.daily.isEmpty ? "为你挑选" : (cloud.dailyFailed ? "上次推荐" : "今日 · \(cloud.daily.count) 首"),
-                 song: cloud.daily.first, heart: false)
+        HStack(spacing: 8) {
+          VStack(alignment: .leading, spacing: 7) {
+            Label(Date.now.formatted(.dateTime.weekday(.wide)), systemImage: "calendar")
+              .font(.caption.bold()).opacity(0.86)
+            Spacer(minLength: 16)
+            HStack(spacing: 5) {
+              Text("每日推荐").font(.title2.bold())
+              Image(systemName: "chevron.right").font(.footnote.bold())
+            }
+            Text(cloud.daily.isEmpty ? "为你挑选" : (cloud.dailyFailed || CloudConnection.dailyStale(cloud.dailyDate) ? "上次推荐" : "今日 · \(cloud.daily.count) 首"))
+              .font(.subheadline).opacity(0.86)
+          }.layoutPriority(1)
+          Spacer(minLength: 0)
+          ZStack {
+            if cloud.daily.isEmpty {
+              Image(systemName: "music.note.list").font(.system(size: 48, weight: .medium))
+                .frame(width: 94, height: 94).glassEffect(in: .rect(cornerRadius: 19)).rotationEffect(.degrees(9))
+            } else {
+              ForEach(Array(cloud.daily.prefix(3).enumerated().reversed()), id: \.offset) { index, song in
+                Artwork(id: song.id, radius: 13)
+                  .overlay(RoundedRectangle(cornerRadius: 13).stroke(.white.opacity(0.25), lineWidth: 0.5))
+                  .shadow(color: .black.opacity(0.23), radius: 6, y: 3)
+                  .rotationEffect(.degrees(Double(index) * 9 - 6)).offset(x: CGFloat(index) * 10 - 8)
+              }
+            }
+          }.frame(maxWidth: 108, maxHeight: 108).padding(.trailing, 9).accessibilityHidden(true)
+        }
+        .padding(20).frame(maxWidth: .infinity, minHeight: 156)
+        .foregroundStyle(.white)
+        .background {
+          LinearGradient(colors: [.indigo, .pink], startPoint: .topLeading, endPoint: .bottomTrailing)
+            .overlay {
+              if let first = cloud.daily.first {
+                Artwork(id: first.id, radius: 0).scaledToFill().blur(radius: 28).opacity(0.78)
+              }
+            }
+            .overlay(LinearGradient(colors: [.black.opacity(0.58), .clear], startPoint: .leading, endPoint: .trailing))
+        }.clipShape(.rect(cornerRadius: 24))
       }.accessibilityIdentifier("dailyCollection")
       Button(action: openHeart) {
-        PickTile(title: "心动模式", caption: "红心歌曲和相似推荐", song: cloud.liked.first, heart: true)
+        HStack(spacing: 13) {
+          Image(systemName: "heart.fill").foregroundStyle(.white).font(.title2)
+            .frame(width: 48, height: 48).background(.pink.gradient, in: Circle())
+          VStack(alignment: .leading, spacing: 3) {
+            Text("心动模式").font(.headline)
+            Text("红心歌曲和相似推荐").font(.caption).foregroundStyle(.secondary)
+          }
+          Spacer(minLength: 0)
+          Image(systemName: "waveform").font(.title2).foregroundStyle(.pink)
+        }.padding(.horizontal, 17).padding(.vertical, 13)
+          .background(.pink.opacity(0.09), in: .rect(cornerRadius: 21))
       }.accessibilityIdentifier("heartMode")
     }.buttonStyle(ShelfPress()).padding(.horizontal, 20)
-  }
-}
-
-private struct PickTile: View {
-  let title: String
-  let caption: String
-  let song: Song?
-  let heart: Bool
-
-  var body: some View {
-    LinearGradient(colors: heart ? [.pink, .indigo] : [.cyan, .blue], startPoint: .topLeading,
-                   endPoint: .bottomTrailing)
-      .aspectRatio(1, contentMode: .fit)
-      .overlay {
-        if let song { Artwork(id: song.id, radius: 0) }
-      }
-      .overlay(LinearGradient(colors: [.black.opacity(0.1), .clear, .black.opacity(0.83)],
-                              startPoint: .top, endPoint: .bottom))
-      .overlay(alignment: .topLeading) {
-        Group {
-          if heart { Image(systemName: "heart.fill") }
-          else { Text(Date.now, format: .dateTime.day(.twoDigits)) }
-        }.font(.headline.bold()).frame(width: 37, height: 37)
-          .background(.ultraThinMaterial, in: Circle()).environment(\.colorScheme, .dark).padding(12)
-      }
-      .overlay(alignment: .bottomLeading) {
-        VStack(alignment: .leading, spacing: 4) {
-          Text(title).font(.headline)
-          Text(caption).font(.caption).opacity(0.88)
-        }.lineLimit(1).minimumScaleFactor(0.78).padding(13)
-      }
-      .foregroundStyle(.white).clipShape(.rect(cornerRadius: 18))
-      .accessibilityElement(children: .combine)
   }
 }
 
@@ -126,7 +141,7 @@ private struct DailyCollection: View {
   @State private var adding = false
   var body: some View {
     ScrollView {
-      if cloud.account == nil {
+      if cloud.account == nil && cloud.daily.isEmpty {
         CloudSignInPrompt(message: "登录后，查看网易云音乐为你准备的每日推荐。")
       } else if cloud.daily.isEmpty {
         if cloud.dailyLoading {
@@ -256,54 +271,6 @@ private struct ShelfPress: ButtonStyle {
     configuration.label.opacity(configuration.isPressed ? 0.82 : 1)
       .scaleEffect(!reduce && configuration.isPressed ? 0.96 : 1)
       .animation(.smooth(duration: 0.18), value: configuration.isPressed)
-  }
-}
-
-private struct RecentShelf: View {
-  @Environment(Player.self) private var player
-  let width: CGFloat
-  var body: some View {
-    let songs = player.activity.recent
-    VStack(alignment: .leading, spacing: 10) {
-      HStack {
-        Text("最近播放").font(Layout.section)
-        Spacer()
-        NavigationLink("查看全部") { PlaybackHistory() }
-          .accessibilityIdentifier("allRecent").font(.subheadline).foregroundStyle(.secondary)
-      }.padding(.horizontal, 20)
-      if songs.isEmpty {
-        Label("听过的歌曲会出现在这里", systemImage: "clock.arrow.circlepath")
-          .font(.subheadline).foregroundStyle(.secondary).padding(.horizontal, 20).frame(
-            minHeight: 48)
-      } else {
-        ScrollView(.horizontal) {
-          LazyHStack(alignment: .top, spacing: Layout.gap) {
-            ForEach(songs.prefix(12)) { song in
-              Button {
-                player.select(song, in: songs)
-              } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                  Artwork(id: song.id, radius: 9).frame(width: width, height: width)
-                    .overlay(alignment: .bottomTrailing) {
-                      if player.playing && player.current == song {
-                        Image(systemName: "waveform").font(.caption).foregroundStyle(.white)
-                          .padding(6).background(.black.opacity(0.5), in: Circle()).padding(4)
-                      }
-                    }
-                  Text(song.title).font(.caption.bold())
-                  Text(song.artist).font(.caption2).foregroundStyle(.secondary)
-                }.frame(width: width, alignment: .leading).lineLimit(1)
-              }.buttonStyle(ShelfPress()).accessibilityIdentifier("recent-\(song.id)")
-                .contextMenu {
-                  Button("从历史中移除", systemImage: "clock.badge.xmark", role: .destructive) {
-                    player.activity.forget(song)
-                  }
-                }
-            }
-          }.padding(.horizontal, 20)
-        }.scrollIndicators(.hidden)
-      }
-    }
   }
 }
 

@@ -145,3 +145,55 @@ extension MusicServiceTests {
     XCTAssertEqual(HeartMix.songs(seed: a, recommendations: [b, a, b]), [a, b])
   }
 }
+
+extension MusicServiceTests {
+  func testColdStartSharesVerificationAndBindsOfflineHomeToSavedSession() async throws {
+    let name = UUID().uuidString
+    let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+    let root = URL.temporaryDirectory.appendingPathComponent(name)
+    let store = SessionStore(service: name)
+    defer {
+      try? store.remove(.cloud)
+      prefs.removePersistentDomain(forName: name)
+      try? FileManager.default.removeItem(at: root)
+    }
+    try store.save(Data([8]), for: .cloud)
+    let accounts = MusicAccounts(prefs: prefs, store: store)
+    let service = TestService(platform: .cloud)
+    var calls = 0
+    service.beforeReply = { calls += 1 }
+    let model = CloudConnection(cacheRoot: root, feeds: TestFeeds())
+    model.attach(accounts)
+    async let first: Void = model.restore(using: service)
+    async let second: Void = model.restore(using: service)
+    _ = await (first, second)
+    XCTAssertEqual(calls, 1)
+    XCTAssertEqual(model.account?.userID, "8")
+    await model.refresh()
+    XCTAssertEqual(model.daily.count, 1)
+    let coldAccounts = MusicAccounts(prefs: prefs, store: store)
+    let cold = CloudConnection(cacheRoot: root)
+    cold.attach(coldAccounts)
+    service.beforeReply = { throw URLError(.timedOut) }
+    await cold.restore(using: service)
+    XCTAssertNil(cold.account)
+    XCTAssertEqual(cold.daily, model.daily)
+    XCTAssertNotNil(cold.cacheLabel)
+    XCTAssertTrue(cold.canRecover)
+    do {
+      try await cold.service.ensureSession?()
+      XCTFail("An unverified session must not fall back to guest playback")
+    } catch { XCTAssertEqual(PlaybackErrors.classify(error).0, .network) }
+    try store.save(Data([9]), for: .cloud)
+    let switched = CloudConnection(cacheRoot: root)
+    switched.attach(coldAccounts)
+    await switched.restore(using: service)
+    XCTAssertTrue(switched.daily.isEmpty)
+    service.beforeReply = nil
+    service.reject = true
+    await cold.restore(using: service)
+    XCTAssertNil(cold.cacheLabel)
+    XCTAssertTrue(cold.daily.isEmpty)
+    XCTAssertTrue(cold.problem?.contains("重新登录") == true)
+  }
+}

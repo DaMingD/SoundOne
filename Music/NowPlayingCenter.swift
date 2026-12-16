@@ -12,7 +12,7 @@ import UIKit
   func attach(_ player: Player) {
     self.player = player
     let c = MPRemoteCommandCenter.shared()
-    c.playCommand.addTarget { [weak self] _ in self?.run { if !$0.playing { $0.toggle() } } ?? .commandFailed }
+    c.playCommand.addTarget { [weak self] _ in self?.run { $0.requestPlay() } ?? .commandFailed }
     c.pauseCommand.addTarget { [weak self] _ in self?.run { $0.pauseIfPlaying() } ?? .commandFailed }
     c.togglePlayPauseCommand.addTarget { [weak self] _ in self?.run { $0.toggle() } ?? .commandFailed }
     c.nextTrackCommand.addTarget { [weak self] _ in self?.run { $0.move(1) } ?? .commandFailed }
@@ -60,12 +60,12 @@ import UIKit
     var info: [String: Any] = [
       MPMediaItemPropertyTitle: song.title,
       MPMediaItemPropertyArtist: song.artist,
-      MPMediaItemPropertyPlaybackDuration: player.duration,
       MPNowPlayingInfoPropertyElapsedPlaybackTime: player.playbackTime,
-      MPNowPlayingInfoPropertyPlaybackRate: player.playing ? 1.0 : 0.0,
+      MPNowPlayingInfoPropertyPlaybackRate: player.advancing ? 1.0 : 0.0,
       MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
       MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
     ]
+    if player.duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = player.duration }
     if let album = song.remote?.album { info[MPMediaItemPropertyAlbumTitle] = album }
     if let i = player.queue.firstIndex(of: song) {
       info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = i
@@ -73,7 +73,7 @@ import UIKit
     }
     if artworkFor == song.id, let artwork { info[MPMediaItemPropertyArtwork] = artwork }
     MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-    MPNowPlayingInfoCenter.default().playbackState = player.playing ? .playing : .paused
+    MPNowPlayingInfoCenter.default().playbackState = player.advancing ? .playing : .paused
     if reload || artworkFor != song.id { loadArtwork(song.id, player) }
   }
 

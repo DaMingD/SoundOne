@@ -204,6 +204,9 @@ struct PlaybackPreferences: View {
     List {
       CurrentSource()
       Section {
+        NavigationLink("播放诊断") { PlaybackDiagnosticsView() }.accessibilityIdentifier("playbackDiagnostics")
+      }
+      Section {
         Picker("Wi-Fi 播放音质", selection: $wifi) {
           ForEach(QualityPolicy.choices, id: \.self) { Text(QualityPolicy.title($0)).tag($0) }
         }.accessibilityIdentifier("wifiQuality")

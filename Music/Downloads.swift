@@ -522,34 +522,72 @@ private struct JobRow: View {
 
 // MARK: Cloud disk (read-only)
 
-struct CloudDiskPage: Sendable {
-  var tracks: [MusicTrack]
-  var used: Int64
-  var capacity: Int64
-  var count: Int
-  var more: Bool
+private extension KeyedDecodingContainer {
+  func diskNumber(_ key: Key) -> Int64? {
+    if let n = try? decode(Int64.self, forKey: key) { return n }
+    guard let text = try? decode(String.self, forKey: key) else { return nil }
+    return Int64(text)
+  }
+  func diskText(_ key: Key) -> String? {
+    guard let s = try? decode(String.self, forKey: key).trimmingCharacters(in: .whitespacesAndNewlines),
+          !s.isEmpty else { return nil }
+    return s
+  }
+}
+
+struct CloudDiskPage: Sendable, Decodable {
+  let tracks: [MusicTrack]
+  let used: Int64
+  let capacity: Int64
+  let count: Int
+  let rawCount: Int
+  let hasMore: Bool?
+
+  private enum Keys: String, CodingKey { case data, count, size, maxSize, hasMore }
+  private struct Row: Decodable {
+    let track: MusicTrack?
+    private enum Fields: String, CodingKey {
+      case simpleSong, songId, songName, fileName, artist, album, id, name, dt
+    }
+    init(from decoder: Decoder) throws {
+      guard let c = try? decoder.container(keyedBy: Fields.self) else { track = nil; return }
+      let simple = try? c.decode(CloudSong.self, forKey: .simpleSong)
+      let info = try? c.nestedContainer(keyedBy: Fields.self, forKey: .simpleSong)
+      let innerID = info?.diskNumber(.id) ?? 0
+      guard let id = innerID > 0 ? innerID : c.diskNumber(.songId), id > 0 else { track = nil; return }
+      let name = info?.diskText(.name) ?? c.diskText(.songName) ?? c.diskText(.fileName)
+      guard let name else { track = nil; return }
+      let original = simple?.track
+      if let original, simple?.id == id, original.title == name, !original.artist.isEmpty {
+        track = original
+        return
+      }
+      var item = MusicTrack(id: TrackID(platform: .cloud, origin: .online, rawID: String(id)),
+        title: name, artist: c.diskText(.artist) ?? "未知艺人", album: original?.album ?? c.diskText(.album),
+        artwork: original?.artwork, durationMS: original?.durationMS ?? info?.diskNumber(.dt).flatMap(Int.init(exactly:)), isrc: nil)
+      item.albumID = original?.albumID
+      item.fee = original?.fee
+      track = simple?.privilege?.apply(item) ?? item
+    }
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: Keys.self)
+    let rows = try c.decode([Row].self, forKey: .data)
+    rawCount = rows.count
+    tracks = rows.compactMap(\.track)
+    used = max(0, c.diskNumber(.size) ?? 0)
+    capacity = max(0, c.diskNumber(.maxSize) ?? 0)
+    count = c.diskNumber(.count).flatMap(Int.init(exactly:)) ?? rawCount
+    if let flag = try? c.decode(Bool.self, forKey: .hasMore) { hasMore = flag }
+    else if let flag = c.diskNumber(.hasMore) { hasMore = flag != 0 }
+    else { hasMore = c.diskText(.hasMore).flatMap(Bool.init) }
+  }
 }
 
 extension CloudService {
-  /// Songs the signed-in user uploaded to their NetEase cloud disk.
   func cloudDisk(offset: Int, limit: Int = 30) async throws -> CloudDiskPage {
-    struct Reply: Decodable {
-      struct Item: Decodable {
-        let simpleSong: CloudSong?
-        let songName: String?
-        let artist: String?
-        let album: String?
-      }
-      let data: [Item]?
-      let count: Int?
-      let size: String?
-      let maxSize: String?
-      let hasMore: Bool?
-    }
-    let reply = try await fetch(Reply.self, "/api/v1/cloud/get", ["limit": limit, "offset": offset], needsLogin: true)
-    let tracks = (reply.data ?? []).compactMap { $0.simpleSong?.track }
-    return CloudDiskPage(tracks: tracks, used: Int64(reply.size ?? "") ?? 0, capacity: Int64(reply.maxSize ?? "") ?? 0,
-                         count: reply.count ?? tracks.count, more: reply.hasMore ?? false)
+    try await fetch(CloudDiskPage.self, "/api/v1/cloud/get", ["limit": limit, "offset": offset], needsLogin: true)
   }
 }
 
@@ -557,6 +595,7 @@ struct CloudDiskView: View {
   @Environment(Player.self) private var player
   @Environment(CloudConnection.self) private var cloud
   @State private var pager = Pager<MusicTrack>()
+  @State private var skipped = 0
   @State private var used: Int64 = 0
   @State private var capacity: Int64 = 0
   @State private var count = 0
@@ -574,13 +613,16 @@ struct CloudDiskView: View {
             Text("已用 \(bytes(used)) / \(bytes(capacity)) · \(count) 首").font(.footnote).foregroundStyle(.secondary)
           }
         }
+        if skipped > 0 {
+          Text("有 \(skipped) 个文件缺少可用的歌曲信息").font(.footnote).foregroundStyle(.secondary)
+        }
         if !songs.isEmpty { PlayAllBar(songs: songs) }
         ForEach(songs) { SongRow(song: $0, queue: songs) }
         if let failure {
           Button("加载失败：\(failure)，轻点重试") { self.failure = nil; load() }.font(.footnote)
         } else if pager.more {
-          ProgressView().frame(maxWidth: .infinity).onAppear { load() }
-        } else if songs.isEmpty {
+          ProgressView().frame(maxWidth: .infinity).id(pager.cursor).onAppear { load() }
+        } else if songs.isEmpty && skipped == 0 {
           ContentUnavailableView("云盘为空", systemImage: "icloud", description: Text("上传歌曲需要在网易云音乐电脑客户端中进行。"))
         }
       }
@@ -597,7 +639,9 @@ struct CloudDiskView: View {
       defer { loading = false }
       do {
         let page = try await player.cloud.service.cloudDisk(offset: offset)
-        pager.absorb(page.tracks, serverHasMore: page.more)
+        skipped += page.rawCount - page.tracks.count
+        let more = page.hasMore ?? (offset + page.rawCount < page.count)
+        pager.absorb(page.tracks, serverHasMore: more, rawCount: page.rawCount)
         used = page.used
         capacity = page.capacity
         count = page.count

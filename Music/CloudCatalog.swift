@@ -145,6 +145,8 @@ extension CloudService {
     let byID = Dictionary(detailed.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     let merged = tracks.map { t in byID[t.id].map { d in
       var m = t
+      m.trackNumber = t.trackNumber ?? d.trackNumber
+      m.disc = t.disc ?? d.disc
       m.maxLevel = d.maxLevel
       m.unplayable = d.unplayable
       m.fee = d.fee ?? t.fee

@@ -63,6 +63,7 @@ struct SessionStore: Sendable {
   private let store: SessionStore
   private(set) var verified: [MusicPlatform: MusicAccount] = [:]
   private var revisions: [MusicPlatform: UUID] = [:]
+  private var connecting: [MusicPlatform: UUID] = [:]
 
   init(
     prefs: UserDefaults = .musicPreferences,
@@ -83,8 +84,19 @@ struct SessionStore: Sendable {
     prefs.removeObject(forKey: "demoAccounts")
   }
 
+  func bindCache(_ folder: String, to digest: String) {
+    prefs.set([digest: folder], forKey: "home.binding.v1")
+  }
+
+  func boundCache(for digest: String) -> String? {
+    prefs.dictionary(forKey: "home.binding.v1")?[digest] as? String
+  }
+
+  func savedCloudSession() throws -> Data? { try store.read(.cloud) }
+
   func restore(using service: any AuthorizedMusicService) async throws {
     let platform = service.platform
+    guard connecting[platform] == nil else { throw ServiceError.superseded }
     guard let session = try store.read(platform) else {
       verified[platform] = nil
       return
@@ -92,12 +104,17 @@ struct SessionStore: Sendable {
     do {
       try await validate(session, using: service, persist: false)
     } catch ServiceError.invalidSession {
+      try Task.checkCancellation()
       try disconnect(platform)
       throw ServiceError.invalidSession
     }
   }
 
   func connect(_ session: Data, using service: any AuthorizedMusicService) async throws {
+    let token = UUID()
+    let platform = service.platform
+    connecting[platform] = token
+    defer { if connecting[platform] == token { connecting[platform] = nil } }
     try await validate(session, using: service, persist: true)
   }
 
@@ -112,6 +129,7 @@ struct SessionStore: Sendable {
     do {
       account = try await service.verify(session: session)
     } catch {
+      try Task.checkCancellation()
       guard revisions[platform] == revision else { throw ServiceError.superseded }
       throw error
     }
@@ -127,6 +145,7 @@ struct SessionStore: Sendable {
   func disconnect(_ platform: MusicPlatform) throws {
     revisions[platform] = UUID()
     try store.remove(platform)
+    if platform == .cloud { prefs.removeObject(forKey: "home.binding.v1") }
     verified[platform] = nil
   }
 }

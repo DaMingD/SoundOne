@@ -118,14 +118,15 @@ struct Pager<Item: Identifiable>: Sendable where Item.ID: Hashable & Sendable, I
 
   /// Adds one page; returns how many items were new.
   @discardableResult
-  mutating func absorb(_ page: [Item], serverHasMore: Bool) -> Int {
-    cursor += page.count
+  mutating func absorb(_ page: [Item], serverHasMore: Bool, rawCount: Int? = nil) -> Int {
+    let received = rawCount ?? page.count
+    cursor += received
     var fresh = [Item]()
     for item in page where seen.insert(item.id).inserted { fresh.append(item) }
     repeats += page.count - fresh.count
     items += fresh
     idlePages = fresh.isEmpty ? idlePages + 1 : 0
-    more = serverHasMore && !page.isEmpty && idlePages < Self.maxIdlePages
+    more = serverHasMore && received > 0 && idlePages < Self.maxIdlePages
     return fresh.count
   }
 

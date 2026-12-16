@@ -360,7 +360,7 @@ struct CloudLogin: View {
           for index in 0..<3 {
             do {
               try await accounts.connect(session, using: service)
-              player.cloud.service.browser = candidate
+              player.cloud.connected(candidate)
               loginLog.info("account verified")
               connected()
               dismiss()

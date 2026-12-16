@@ -105,7 +105,7 @@ struct CloudPrivilege: Decodable {
   }
 }
 
-struct CloudList: Decodable, Identifiable, Hashable {
+struct CloudList: Codable, Identifiable, Hashable {
   let id: Int64
   let name: String
   var coverImgUrl: String? = nil
@@ -124,7 +124,7 @@ struct CloudList: Decodable, Identifiable, Hashable {
   var ToplistType: String? = nil
   var tags: [String]? = nil
   var copywriter: String? = nil
-  struct Creator: Decodable, Hashable {
+  struct Creator: Codable, Hashable {
     var userId: Int64? = nil
     var nickname: String? = nil
     var avatarUrl: String? = nil
@@ -166,7 +166,7 @@ final class CloudRedirect: NSObject, URLSessionTaskDelegate {
 @MainActor final class CloudService {
   var browser: CloudBrowser?
   /// Restores the saved sign-in when a signed request needs it before any screen did.
-  var ensureSession: (() async -> Void)?
+  var ensureSession: (() async throws -> Void)?
   let platform = MusicPlatform.cloud
   private let session: URLSession
   init() {
@@ -185,7 +185,8 @@ final class CloudRedirect: NSObject, URLSessionTaskDelegate {
   }
   private func data(_ path: String, _ params: [String: String]) async throws -> Data {
     let (data, response) = try await session.data(from: url(path, params))
-    guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw CloudError.response }
+    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+    guard status == 200 else { throw LoginIssue.http(status) }
     return data
   }
 
@@ -265,10 +266,16 @@ final class CloudRedirect: NSObject, URLSessionTaskDelegate {
   func signed(_ path: String, _ data: [String: Any] = [:], needsLogin: Bool = true) async throws
     -> Data
   {
-    if browser == nil { await ensureSession?() }
-    let values = await browser?.sessionValues() ?? [:]
+    if browser == nil { try await ensureSession?() }
+    try Task.checkCancellation()
+    let origin = browser
+    let values = try await CloudDeadline.run(.seconds(5)) { await origin?.sessionValues() ?? [:] }
+    guard origin === browser else { throw CancellationError() }
     if needsLogin && values["MUSIC_U"] == nil { throw ServiceError.invalidSession }
-    return try await send(path, data, values)
+    let bytes = try await send(path, data, values)
+    try Task.checkCancellation()
+    guard origin === browser else { throw CancellationError() }
+    return bytes
   }
 
   /// One request, one fixed client identity. A refusal (including risk-control codes -460…-462)
@@ -287,7 +294,7 @@ final class CloudRedirect: NSObject, URLSessionTaskDelegate {
     let message: String?
   }
   /// Some routes leave out `code` on success; only an explicit non-200 code is an error.
-  private func check(_ bytes: Data) throws {
+  func check(_ bytes: Data) throws {
     let status = try JSONDecoder().decode(Status.self, from: bytes)
     guard let code = status.code else { return }
     if code == 301 { throw ServiceError.invalidSession }
@@ -381,41 +388,42 @@ final class CloudRedirect: NSObject, URLSessionTaskDelegate {
     try await playback(for: id, levels: CloudSongURL.levels)
   }
 
-  /// Resolves a playable link, trying each quality level in turn (best first). A full track at
-  /// a lower level beats a trial clip at a higher one.
+  /// Resolve once at the selected quality. An expired login must not silently become guest playback.
   func playback(for id: TrackID, levels: [String]) async throws -> PlaybackResource {
     let number = try number(id)
-    if browser == nil { await ensureSession?() }
+    if browser == nil { try await ensureSession?() }
+    try Task.checkCancellation()
     if let browser {
-      let values = await browser.sessionValues()
-      if values["MUSIC_U"] != nil, let n = Int64(number) {
-        var trial: CloudSongURL.Source?
-        for level in levels {
-          try Task.checkCancellation()
-          let bytes = try await send(
-            "/api/song/enhance/player/url/v1",
-            ["ids": "[\(n)]", "level": level, "encodeType": "flac"], values)
-          // A platform refusal ends the ladder; it is reported, never worked around.
-          if let code = (try? JSONDecoder().decode(Status.self, from: bytes))?.code, (-462 ... -460).contains(code) {
-            throw LoginIssue.server(code)
-          }
-          guard let source = try CloudSongURL.decode(bytes, id: n) else { continue }
-          loginLog.info(
-            "song url level \(source.level ?? "-", privacy: .public) trial \(source.isTrial, privacy: .public)")
-          if source.isTrial {
-            trial = trial ?? source
-            continue
-          }
-          return source.resource()
+      let values = try await CloudDeadline.run(.seconds(5)) { await browser.sessionValues() }
+      guard browser === self.browser else { throw CancellationError() }
+      guard values["MUSIC_U"] != nil else { throw ServiceError.invalidSession }
+      if let n = Int64(number) {
+        // Exactly one request per call, so one resolver fetch is one network attempt.
+        // There is no automatic step down to another level: an empty answer can just as well
+        // mean no rights for this account, and nothing in the reply says a level is unsupported.
+        // The listener can still choose another level by hand.
+        let level = levels.first ?? "exhigh"
+        try Task.checkCancellation()
+        let bytes = try await send(
+          "/api/song/enhance/player/url/v1",
+          ["ids": "[\(n)]", "level": level, "encodeType": "flac"], values)
+        guard browser === self.browser else { throw CancellationError() }
+        try check(bytes)
+        // `decode` also reports a refusal or other non-success code on the song's own entry.
+        guard let source = try CloudSongURL.decode(bytes, id: n) else {
+          loginLog.info("song url none for signed session")
+          throw CloudError.noAudio
         }
-        if let trial { return trial.resource() }
-        loginLog.info("song url none for signed session")
-        throw CloudError.noAudio
+        loginLog.info(
+          "song url level \(source.level ?? "-", privacy: .public) trial \(source.isTrial, privacy: .public)")
+        return source.resource()
       }
-      loginLog.info("signed session missing, using public link")
+      throw ServiceError.wrongSource
     }
     let endpoint = url("song/media/outer/url", ["id": number])
     let (_, response) = try await session.data(from: endpoint)
+    guard browser == nil else { throw CancellationError() }
+    if let status = (response as? HTTPURLResponse)?.statusCode, status >= 400 { throw LoginIssue.http(status) }
     guard let http = response as? HTTPURLResponse, (300..<400).contains(http.statusCode),
       let location = http.value(forHTTPHeaderField: "Location"), let raw = URL(string: location),
       let media = CloudRedirect.allowed(raw)

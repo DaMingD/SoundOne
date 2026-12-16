@@ -121,10 +121,10 @@ struct NowPlaying: View {
                   description: Text(player.lyricsFailed ? "请检查网络后重新打开歌词。" : "这首歌暂时没有歌词。"))
               } else {
                 LyricPreview(preview: seeking, lines: lines, times: player.lyricTimes,
-                             rich: player.richLyrics?.lines)
+                             rich: player.richLyrics?.lines).id(player.current.id)
               }
             case 2:
-              SongComments(song: player.current, standalone: true)
+              SongComments(song: player.current)
             default:
               QueueList(dark: true)
             }
@@ -141,11 +141,16 @@ struct NowPlaying: View {
           Button {
             player.toggle()
           } label: {
-            Image(systemName: player.playing ? "pause.fill" : "play.fill").contentTransition(
+            Image(systemName: player.playbackRequested ? "pause.fill" : "play.fill").contentTransition(
               .symbolEffect(.replace)
             ).font(.system(size: 34))
               .frame(width: 72, height: 72).crystal()
-          }.accessibilityLabel(player.playing ? "暂停" : "播放")
+          }.accessibilityLabel(player.playbackRequested ? "暂停" : "播放")
+            .overlay(alignment: .bottom) {
+              if player.buffering || player.waitingForNetwork {
+                ProgressView().controlSize(.small).allowsHitTesting(false)
+              }
+            }
           Spacer()
           Button("下一首", systemImage: "forward.fill") { player.move(1) }
           Spacer()
@@ -175,7 +180,7 @@ struct NowPlaying: View {
       }.padding(.horizontal, 30).frame(width: geo.size.width, height: geo.size.height)
     }
     .background {
-      CoverLight(id: player.current.id, playing: player.playing).overlay(
+      CoverLight(id: player.current.id, playing: player.advancing).overlay(
         Color.black.opacity(panel == 0 ? 0 : 0.24)
       )
       .clipShape(.rect(cornerRadius: min(42, distance * 0.62)))
@@ -220,7 +225,7 @@ struct SongProgress: View {
     let pos = seeking ?? player.position
     VStack(spacing: 0) {
       PlaybackBar(
-        title: "播放进度", fraction: pos / player.duration, knob: true
+        title: "播放进度", fraction: player.duration > 0 ? min(1, pos / player.duration) : 0, knob: true
       ) { fraction, ended in
         if ended {
           player.seek(fraction * player.duration)
@@ -228,7 +233,7 @@ struct SongProgress: View {
         } else {
           seeking = fraction * player.duration
         }
-      }
+      }.disabled(player.duration <= 0)
       HStack {
         Text(time(pos)).accessibilityIdentifier("elapsedTime")
         Spacer()
@@ -244,7 +249,7 @@ struct SongProgress: View {
           }
         }
         Spacer()
-        Text("−" + time(player.duration - pos))
+        Text(player.remainingSeconds(at: pos).map { "−" + time(Double($0)) } ?? "–:––")
       }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
     }.padding(.top, radio ? 0 : 8)
   }

@@ -110,8 +110,10 @@ extension CloudService {
   func toplists() async throws -> [CloudList] {
     struct Reply: Decodable { let list: [CloudList]? }
     var bytes = try await signed("/api/toplist", needsLogin: false)
+    try check(bytes)
     bytes = Self.dropNullDuplicates(bytes, key: "updateFrequency")
-    return try JSONDecoder().decode(Reply.self, from: bytes).list ?? []
+    guard let charts = try JSONDecoder().decode(Reply.self, from: bytes).list, !charts.isEmpty else { throw LoginIssue.malformed }
+    return charts
   }
 
   /// The chart route sends some keys twice, first as null and then with the value. Drop the

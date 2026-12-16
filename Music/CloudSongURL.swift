@@ -16,7 +16,11 @@ enum CloudSongURL {
     var size: Int? = nil
     var gain: Double? = nil
     var peak: Double? = nil
+    /// Seconds the link stays valid, as NetEase states it (`expi`).
+    var expiresIn: Int? = nil
   }
+  /// Used only when NetEase does not state how long a link lasts: deliberately short.
+  static let fallbackLifetime: TimeInterval = 10 * 60
 
   /// Quality tiers to try by default, best first.
   static let levels = ["lossless", "exhigh", "standard"]
@@ -64,28 +68,26 @@ enum CloudSongURL {
     return made
   }()
 
-  /// Builds a signed eapi request. Signed-in requests carry the web session the way NetEase's
-  /// desktop client does, which is what a web sign-in cookie belongs to.
+  /// The same app and OS identify the request in both the HTTP and payload metadata.
+  private static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+  private static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
+  private static let systemVersion: String = {
+    let v = ProcessInfo.processInfo.operatingSystemVersion
+    return "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+  }()
+
   static func eapi(
     _ path: String, data: [String: Any], session: [String: String]
   ) throws -> URLRequest {
     let now = Date().timeIntervalSince1970
-    let signedIn = session["MUSIC_U"] != nil
-    var header: [String: String]
-    if signedIn {
-      header = [
-        "osver": "Microsoft-Windows-10-Professional-build-19045-64bit", "deviceId": deviceID,
-        "os": "pc", "appver": "3.1.17.204416", "versioncode": "140", "mobilename": "",
-        "buildver": String(Int(now)), "resolution": "1920x1080", "__csrf": session["__csrf"] ?? "",
-        "channel": "netease", "requestId": "\(Int64(now * 1000))_\(Int.random(in: 1000...9999))",
-      ]
-      header["MUSIC_U"] = session["MUSIC_U"]
-    } else {
-      // Anonymous requests present as the iPhone client.
-      header = [
-        "os": "ios", "appver": "9.0.90", "osver": "18.0", "buildver": String(Int(now)),
-        "channel": "distribution", "requestId": "\(Int64(now * 1000))_0000", "__csrf": "",
-      ]
+    var header = [
+      "os": "ios", "osver": systemVersion, "appver": version, "versioncode": build,
+      "requestId": "\(Int64(now * 1000))_\(Int.random(in: 1000...9999))",
+      "__csrf": session["__csrf"] ?? "",
+    ]
+    if let login = session["MUSIC_U"], !login.isEmpty {
+      header["MUSIC_U"] = login
+      header["deviceId"] = deviceID
     }
     var payload = data
     payload["header"] = header
@@ -103,11 +105,7 @@ enum CloudSongURL {
     request.httpShouldHandleCookies = false
     request.timeoutInterval = 15
     request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-    request.setValue(
-      signedIn
-        ? "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)"
-        : "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
-      forHTTPHeaderField: "User-Agent")
+    request.setValue("SoundOne/\(version) (iOS \(systemVersion); build \(build))", forHTTPHeaderField: "User-Agent")
     request.setValue(
       header.keys.sorted().map { component($0) + "=" + component(header[$0] ?? "") }
         .joined(separator: "; "), forHTTPHeaderField: "Cookie")
@@ -125,6 +123,8 @@ enum CloudSongURL {
     struct Reply: Decodable {
       struct Item: Decodable {
         let id: Int64
+        /// The song's own status; non-200 means this song was not served (refused, no rights…).
+        let code: Int?
         let url: String?
         let br: Int?
         let level: String?
@@ -132,6 +132,7 @@ enum CloudSongURL {
         let size: Int?
         let gain: Double?
         let peak: Double?
+        let expi: Int?
         let freeTrialInfo: Trial?
       }
       struct Trial: Decodable {}
@@ -141,12 +142,15 @@ enum CloudSongURL {
     let reply = try JSONDecoder().decode(Reply.self, from: data)
     if reply.code == 301 { throw ServiceError.invalidSession }
     guard reply.code == 200 else { throw LoginIssue.server(reply.code) }
-    guard let item = reply.data?.first(where: { $0.id == id }), let raw = item.url,
-      let url = URL(string: raw), let media = CloudRedirect.allowed(url)
-    else { return nil }
+    guard let item = reply.data?.first(where: { $0.id == id }) else { return nil }
+    // A refusal or failure reported for the song itself is passed on with its code.
+    if let code = item.code, code != 200 { throw LoginIssue.server(code) }
+    // No link with a success code: not available to this account at this level (no rights or
+    // member-only). Reported as unavailable; not retried at other levels.
+    guard let raw = item.url, let url = URL(string: raw), let media = CloudRedirect.allowed(url) else { return nil }
     return Source(
       url: media, level: item.level, bitrate: item.br, format: item.type,
-      isTrial: item.freeTrialInfo != nil, size: item.size, gain: item.gain, peak: item.peak)
+      isTrial: item.freeTrialInfo != nil, size: item.size, gain: item.gain, peak: item.peak, expiresIn: item.expi)
   }
 
 }
@@ -154,7 +158,8 @@ enum CloudSongURL {
 extension CloudSongURL.Source {
   func resource() -> PlaybackResource {
     PlaybackResource(
-      url: url, quality: CloudSongURL.quality(level), expiresAt: Date.now.addingTimeInterval(20 * 60),
+      url: url, quality: CloudSongURL.quality(level),
+      expiresAt: Date.now.addingTimeInterval(expiresIn.map { TimeInterval(max(0, $0)) } ?? CloudSongURL.fallbackLifetime),
       isPreview: isTrial, level: level, bitrate: bitrate, format: format?.lowercased(), size: size,
       gain: gain, peak: peak)
   }

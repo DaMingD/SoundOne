@@ -88,7 +88,7 @@ struct CloudAlbumView: View {
           Button(expanded ? "收起" : "展开") { withAnimation { expanded.toggle() } }.font(.footnote.bold())
         }.frame(maxWidth: .infinity, alignment: .leading)
       }
-      PlayAllBar(songs: songs)
+      PlayAllBar(songs: songs, playTitle: "顺序播放", orderedAlbum: true)
       HStack(spacing: 22) {
         if cloud.account != nil {
           let saved = cloud.collections.isAlbumSaved(album.id) || (info.saved == true && !cloud.collections.loaded.contains(.album))
