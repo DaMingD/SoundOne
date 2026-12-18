@@ -1,0 +1,50 @@
+name: Bug 反馈
+description: 反馈播放异常、歌词错位、界面显示或其他问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 清晰简洁地描述遇到的问题。
+      placeholder: 例如：在 Wi-Fi 切换至蜂窝网络后播放中断...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 列出可以稳定复现该问题的操作步骤。
+      value: |
+        1. 打开 ...
+        2. 点击 ...
+        3. 观察到 ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+      description: 正常情况下你期望发生什么？
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本
+      placeholder: 例如：0.1.15 (16)
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 设备与系统环境
+      placeholder: 例如：iPhone 16 Pro / iOS 26.5
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息 / 截图
+      description: 如有截图、触发时的网络环境或外接音频设备（蓝牙 / AirPlay）信息，请补充在此。

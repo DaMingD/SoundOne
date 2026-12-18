@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 查看更新日志
+    url: https://github.com/DaMingD/SoundOne/blob/main/CHANGELOG.md
+    about: 查看 SoundOne 各版本的功能演进与修复记录

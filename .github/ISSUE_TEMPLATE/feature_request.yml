@@ -1,0 +1,24 @@
+name: 功能建议
+description: 为 SoundOne 提出新功能想法或体验优化建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 描述你希望解决的问题或遇到的不便。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案
+      description: 清晰描述你希望实现的功能或交互方式。
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 参考或补充说明
+      description: 可附上截图、设计参考或其他补充说明。
