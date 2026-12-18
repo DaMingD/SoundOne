@@ -4,6 +4,8 @@
 
 # SoundOne · 听一
 
+**[访问官网 soundone.cn](https://soundone.cn/)** · [官网源码](Website/)
+
 **基于 SwiftUI 与 Liquid Glass 打造的原生 iOS 音乐播放器**
 
 聚焦流畅的本地化播放引擎、AutoMix 智能节拍衔接、沉浸式逐字歌词与精细化缓存管理。<br/>
@@ -138,6 +140,7 @@ xcodebuild test \
 
 ```text
 SoundOne/
+├── Website/                # SoundOne 官网源码（soundone.cn）
 ├── Music/                  # 主应用源码（SwiftUI 界面与核心引擎）
 │   ├── App.swift           # 应用入口与主导航
 │   ├── Player.swift        # 播放状态机与核心调度
