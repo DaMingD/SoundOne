@@ -89,7 +89,7 @@ extension CloudService: LibraryFeeds {
     let key = (try? accounts?.savedCloudSession()).map { digest($0) }
     if let owner {
       let folder = digest(Data(owner.utf8))
-      if let key { accounts?.bindCache(folder, to: key) }
+      if let key { accounts?.bindCache(folder, to: key, owner: owner) }
       return cacheRoot.appendingPathComponent(folder)
     }
     guard let key, let saved = accounts?.boundCache(for: key),
@@ -212,6 +212,7 @@ extension CloudService: LibraryFeeds {
   private var restoreRevision = 0
   private var sessionReady = false
   var onOwner: ((String?) -> Void)?
+  var onOfflineOwner: ((String?) -> Void)?
   var canRecover: Bool {
     !recoveryUsed && loading == nil && (!interrupted.isEmpty || restoreError.map { PlaybackErrors.classify($0).0 == .network } == true)
   }
@@ -277,8 +278,19 @@ extension CloudService: LibraryFeeds {
         restoreError = error
         let (kind, code) = PlaybackErrors.classify(error)
         PlaybackDiagnostics.shared.record(song: "-", stage: .restore, kind, code: code)
-        if kind == .login { discardOfflineCache() }
-        else if kind != .cancelled { await readCache(folder(for: nil)) }
+        if kind == .login {
+          discardOfflineCache()
+          onOfflineOwner?(nil)
+        } else if kind != .cancelled {
+          let bound = folder(for: nil)
+          if kind == .network, let id = accounts.localOwner, !id.isEmpty,
+             bound?.lastPathComponent == SHA256.hash(data: Data(id.utf8)).map({ String(format: "%02x", $0) }).joined() {
+            onOfflineOwner?(id)
+          } else {
+            onOfflineOwner?(nil)
+          }
+          await readCache(bound)
+        }
         guard !Task.isCancelled, token == restoreRevision else { return }
         issue = "恢复网易云登录失败，" + PlaybackErrors.message(error)
       }
@@ -710,19 +722,25 @@ struct CloudCover: View {
     let hue = seed.utf8.reduce(0) { ($0 * 31 + Int($1)) % 360 }
     return Color(hue: Double(hue) / 360, saturation: 0.57, brightness: 0.86)
   }
-  @State private var loaded: UIImage?
+  private struct CoverKey: Equatable {
+    let url: URL?
+    let size: Int
+  }
+  @State private var loaded: (key: CoverKey, image: UIImage)?
   var body: some View {
+    let request = CoverKey(url: url, size: side > 80 ? 600 : 160)
     Group {
-      if let loaded {
-        Image(uiImage: loaded).resizable().scaledToFill().accessibilityIdentifier("loadedCover")
+      if let loaded, loaded.key == request {
+        Image(uiImage: loaded.image).resizable().scaledToFill().accessibilityIdentifier("loadedCover")
       } else {
         placeholder
       }
     }.frame(width: side, height: side).clipShape(RoundedRectangle(cornerRadius: side * 0.13))
-      .task(id: url) {
+      .task(id: request) {
+        guard loaded?.key != request else { return }
         loaded = nil
-        guard let url else { return }
-        loaded = await OnlineCatalog.image(url, size: side > 80 ? 600 : 160)
+        guard let url, let image = await OnlineCatalog.image(url, size: request.size), !Task.isCancelled else { return }
+        loaded = (request, image)
       }
   }
   private var placeholder: some View {

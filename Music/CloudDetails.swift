@@ -7,9 +7,8 @@ struct ProfileButton: View {
     Button {
       open = true
     } label: {
-      Image(systemName: "person.crop.circle.fill").resizable().scaledToFit()
-        .foregroundStyle(.pink.gradient).frame(width: 36, height: 36)
-    }.accessibilityLabel("个人中心")
+      AccountAvatar(side: 36).frame(width: 44, height: 44).contentShape(Circle())
+    }.buttonStyle(.plain).accessibilityLabel("个人中心")
       .sheet(isPresented: $open) { ProfileView().tint(.pink).presentationDragIndicator(.visible) }
   }
 }
@@ -73,9 +72,7 @@ struct PlayAllBar: View {
         Label(playTitle, systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 44)
       }.accessibilityIdentifier("playAll")
       Button {
-        if orderedAlbum { return player.shuffle(songs, from: source) }
-        let mixed = songs.shuffled()
-        if let first = mixed.first { player.select(first, in: mixed) }
+        player.shuffle(songs, from: source)
       } label: {
         Label("随机", systemImage: "shuffle").frame(maxWidth: .infinity, minHeight: 44)
       }

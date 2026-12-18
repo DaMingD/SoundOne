@@ -35,28 +35,19 @@ struct Home: View {
     GeometryReader { g in
       ScrollView {
         VStack(alignment: .leading, spacing: Layout.sectionGap) {
-          HStack {
-            VStack(alignment: .leading, spacing: 5) {
-              Text("主页").font(.largeTitle.bold())
-              Text(
-                "\(Calendar.current.component(.month, from: Date()))月\(Calendar.current.component(.day, from: Date()))日 · \(greeting)"
-              ).font(.subheadline).foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button {
-              profile = true
-            } label: {
-              AccountAvatar(side: 36)
-            }.accessibilityLabel("个人中心")
-          }.padding(.horizontal, 20)
+          PageHeader(title: "主页", subtitle: Date.now.formatted(.dateTime.month().day()) + " · " + greeting) {
+            Button { profile = true } label: {
+              AccountAvatar(side: 36).frame(width: 44, height: 44).contentShape(Circle())
+            }.buttonStyle(.plain).accessibilityLabel("个人中心")
+          }
           if let problem = cloud.problem {
-            Label(problem, systemImage: "exclamationmark.triangle").font(.footnote)
-              .foregroundStyle(.secondary).padding(.horizontal, 20)
+            RetryBanner(message: problem) { await cloud.refresh() }.padding(.horizontal, Layout.margin)
           }
           if let label = cloud.cacheLabel {
-            Text(label).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 20)
+            Label(label, systemImage: "clock").font(.caption).foregroundStyle(.secondary).padding(.horizontal, Layout.margin)
           }
           DailyShelf(openHeart: openHeart)
+          ThemeShelf()
           if !cloud.recommended.isEmpty {
             CloudListShelf(title: "推荐歌单", lists: cloud.recommended, width: min(174, g.size.width * 0.365))
           }
@@ -73,6 +64,7 @@ struct Home: View {
 private struct DailyShelf: View {
   @Environment(CloudConnection.self) private var cloud
   let openHeart: () -> Void
+  @Environment(\.colorSchemeContrast) private var contrast
 
   var body: some View {
     VStack(spacing: 12) {
@@ -88,17 +80,28 @@ private struct DailyShelf: View {
               Text("每日推荐").font(.title2.bold())
               Image(systemName: "chevron.right").font(.footnote.bold())
             }
-            Text(cloud.daily.isEmpty ? "为你挑选" : (cloud.dailyFailed || CloudConnection.dailyStale(cloud.dailyDate) ? "上次推荐" : "今日 · \(cloud.daily.count) 首"))
+            Text(cloud.daily.isEmpty ? (cloud.dailyLoading ? "正在加载…" : "为你挑选") : (cloud.dailyFailed || CloudConnection.dailyStale(cloud.dailyDate) ? "上次推荐" : "今日 · \(cloud.daily.count) 首"))
               .font(.subheadline).opacity(0.86)
           }.layoutPriority(1)
           Spacer(minLength: 0)
           ZStack {
             if cloud.daily.isEmpty {
-              Image(systemName: "music.note.list").font(.system(size: 48, weight: .medium))
-                .frame(width: 94, height: 94).glassEffect(in: .rect(cornerRadius: 19)).rotationEffect(.degrees(9))
+              ForEach([2, 1, 0], id: \.self) { layer in
+                RoundedRectangle(cornerRadius: 18)
+                  .fill(.white.opacity(layer == 0 ? 0.22 : 0.1))
+                  .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.white.opacity(0.34)))
+                  .frame(width: 84, height: 84)
+                  .overlay {
+                    if layer == 0 {
+                      Image(systemName: "music.note.list").font(.system(size: 36, weight: .semibold))
+                    }
+                  }
+                  .rotationEffect(.degrees(Double(layer) * 10 - 8))
+                  .offset(x: CGFloat(layer) * 9 - 9)
+              }
             } else {
               ForEach(Array(cloud.daily.prefix(3).enumerated().reversed()), id: \.offset) { index, song in
-                Artwork(id: song.id, radius: 13)
+                Artwork(id: song.id, radius: 13).frame(width: 92, height: 92)
                   .overlay(RoundedRectangle(cornerRadius: 13).stroke(.white.opacity(0.25), lineWidth: 0.5))
                   .shadow(color: .black.opacity(0.23), radius: 6, y: 3)
                   .rotationEffect(.degrees(Double(index) * 9 - 6)).offset(x: CGFloat(index) * 10 - 8)
@@ -115,7 +118,7 @@ private struct DailyShelf: View {
                 Artwork(id: first.id, radius: 0).scaledToFill().blur(radius: 28).opacity(0.78)
               }
             }
-            .overlay(LinearGradient(colors: [.black.opacity(0.58), .clear], startPoint: .leading, endPoint: .trailing))
+            .overlay(LinearGradient(colors: [.black.opacity(contrast == .increased ? 0.86 : 0.72), .black.opacity(0.38), .clear], startPoint: .leading, endPoint: .trailing))
         }.clipShape(.rect(cornerRadius: 24))
       }.accessibilityIdentifier("dailyCollection")
       Button(action: openHeart) {
@@ -129,7 +132,8 @@ private struct DailyShelf: View {
           Spacer(minLength: 0)
           Image(systemName: "waveform").font(.title2).foregroundStyle(.pink)
         }.padding(.horizontal, 17).padding(.vertical, 13)
-          .background(.pink.opacity(0.09), in: .rect(cornerRadius: 21))
+          .background(.pink.opacity(0.11), in: .rect(cornerRadius: 21))
+          .overlay(RoundedRectangle(cornerRadius: 21).strokeBorder(.pink.opacity(0.16)).allowsHitTesting(false))
       }.accessibilityIdentifier("heartMode")
     }.buttonStyle(ShelfPress()).padding(.horizontal, 20)
   }
@@ -139,13 +143,25 @@ private struct DailyCollection: View {
   @Environment(CloudConnection.self) private var cloud
   @Environment(Player.self) private var player
   @State private var adding = false
+  @State private var styles = false
+  @State private var selecting = false
   var body: some View {
+    VStack(spacing: 0) {
+      Picker("推荐方式", selection: $styles) {
+        Text("默认推荐").tag(false)
+        Text("风格推荐").tag(true)
+      }.pickerStyle(.segmented).padding(.horizontal, 20).padding(.vertical, 8)
+      if styles { StylePicks() } else { dailyList }
+    }.navigationTitle("每日推荐").navigationBarTitleDisplayMode(.inline)
+  }
+
+  private var dailyList: some View {
     ScrollView {
       if cloud.account == nil && cloud.daily.isEmpty {
         CloudSignInPrompt(message: "登录后，查看网易云音乐为你准备的每日推荐。")
       } else if cloud.daily.isEmpty {
         if cloud.dailyLoading {
-          ProgressView("正在加载每日推荐").padding(.top, 80)
+          CatalogLoading(title: "正在加载每日推荐")
         } else {
           ContentUnavailableView {
             Label(cloud.dailyFailed ? "每日推荐加载失败" : "今天暂无推荐", systemImage: "calendar")
@@ -185,11 +201,12 @@ private struct DailyCollection: View {
           }
         }.padding(20)
       }
-    }.environment(\.queueSource, "每日推荐").navigationTitle("每日推荐").navigationBarTitleDisplayMode(.inline)
+    }.environment(\.queueSource, "每日推荐")
       .refreshable { await cloud.refresh() }
       .toolbar {
         if !cloud.daily.isEmpty {
           Menu("更多", systemImage: "ellipsis.circle") {
+            Button("批量选择", systemImage: "checklist") { selecting = true }
             Button("全部加入队列", systemImage: "text.line.last.and.arrowtriangle.forward") {
               player.enqueue(cloud.daily)
             }
@@ -199,6 +216,7 @@ private struct DailyCollection: View {
           }.accessibilityIdentifier("dailyMore")
         }
       }
+      .sheet(isPresented: $selecting) { PickSongs(songs: cloud.daily) }
       .sheet(isPresented: $adding) { AddToPlaylist(songs: cloud.daily) }
   }
 
@@ -296,5 +314,186 @@ struct PlaybackHistory: View {
       } message: {
         Text("不会影响当前队列、歌单和收藏。")
       }
+  }
+}
+
+struct MusicTheme: Identifiable {
+  let id: String
+  let title: String
+  let icon: String
+  let color: Color
+
+  static let scenes = [
+    MusicTheme(id: "清晨", title: "晨光初醒", icon: "sunrise.fill", color: .orange),
+    MusicTheme(id: "学习", title: "专注片刻", icon: "headphones", color: .indigo),
+    MusicTheme(id: "旅行", title: "沿途风景", icon: "mountain.2.fill", color: .teal),
+    MusicTheme(id: "运动", title: "跟着节拍", icon: "figure.run", color: .red),
+    MusicTheme(id: "放松", title: "放慢一点", icon: "leaf.fill", color: .green),
+    MusicTheme(id: "夜晚", title: "夜色渐深", icon: "moon.stars.fill", color: .purple)
+  ]
+  static let styles = ["流行", "民谣", "摇滚", "电子", "爵士", "轻音乐", "说唱"]
+  static func ordered(hour: Int) -> [MusicTheme] {
+    let start = switch hour {
+    case 5..<9: 0
+    case 9..<12: 1
+    case 12..<15: 2
+    case 15..<18: 3
+    case 18..<21: 4
+    default: 5
+    }
+    return Array(scenes[start...] + scenes[..<start])
+  }
+
+  @MainActor static func picks(_ category: String, service: CloudService, excluding: Int64? = nil)
+    async throws -> (name: String, id: Int64, songs: [Song]) {
+    let lists = try await service.categoryLists(category, offset: 0, limit: 12).lists
+    try Task.checkCancellation()
+    guard let list = lists.filter({ $0.id != excluding }).randomElement() ?? lists.first else {
+      return ("", 0, [])
+    }
+    let detail = try await service.playlistDetail(list.id, previewLimit: 60)
+    try Task.checkCancellation()
+    let songs = OnlineCatalog.shared.songs(for: detail.tracks).shuffled()
+    let available = songs.filter { $0.remote?.unplayable == nil }
+    return (list.name, list.id, available.isEmpty ? songs : available)
+  }
+}
+
+private struct ThemeShelf: View {
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text("此刻听点").font(.title2.bold()).padding(.horizontal, Layout.margin)
+      ScrollView(.horizontal) {
+        HStack(spacing: 12) {
+          ForEach(MusicTheme.ordered(hour: Calendar.current.component(.hour, from: .now))) { theme in
+            NavigationLink { PlaylistSquare(picked: theme.id) } label: {
+              VStack(alignment: .leading, spacing: 18) {
+                Image(systemName: theme.icon).font(.title2)
+                Text(theme.title).font(.headline)
+              }.padding(16).frame(width: 148, alignment: .leading).foregroundStyle(.white)
+                .background(alignment: .trailing) {
+                  Image(systemName: theme.icon).font(.system(size: 90)).rotationEffect(.degrees(-14))
+                    .offset(x: 22, y: -8).opacity(0.16).accessibilityHidden(true)
+                }
+                .background(LinearGradient(colors: [theme.color, theme.color.mix(with: .black, by: 0.52)],
+                                           startPoint: .topTrailing, endPoint: .bottomLeading))
+                .clipShape(.rect(cornerRadius: 21))
+            }.buttonStyle(ShelfPress()).accessibilityIdentifier("theme-" + theme.id)
+          }
+        }.padding(.horizontal, Layout.margin)
+      }.scrollIndicators(.hidden)
+    }
+  }
+}
+
+private struct StylePicks: View {
+  @Environment(CloudConnection.self) private var cloud
+  @State private var category = MusicTheme.styles[0]
+  @State private var revision = 0
+  @State private var source = ""
+  @State private var listID: Int64?
+  @State private var remaining: [Song] = []
+  @State private var previous = Set<Int>()
+  @State private var songs: [Song] = []
+  @State private var failure: String?
+  @State private var selecting = false
+
+  var body: some View {
+    VStack(spacing: 8) {
+      ScrollView(.horizontal) {
+        HStack {
+          ForEach(MusicTheme.styles, id: \.self) { style in
+            Button(style) { category = style }.buttonStyle(.bordered).tint(style == category ? .pink : .secondary)
+          }
+        }.padding(.horizontal, 20)
+      }.scrollIndicators(.hidden)
+      ScrollView {
+        VStack(alignment: .leading, spacing: 14) {
+          if let failure {
+            RetryBanner(message: failure) { revision += 1 }
+          } else if songs.isEmpty {
+            CatalogLoading(title: "正在挑选歌曲")
+          } else {
+            Text("选自网易云歌单 · " + source).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+            HStack {
+              Button("换一批", systemImage: "arrow.triangle.2.circlepath") {
+                previous = Set(songs.map(\.id))
+                if remaining.isEmpty {
+                  revision += 1
+                } else {
+                  songs = Array(remaining.prefix(15))
+                  remaining.removeFirst(songs.count)
+                }
+              }
+              Spacer()
+              Button("批量选择", systemImage: "checklist") { selecting = true }
+            }.font(.subheadline).tint(.pink)
+            if songs.allSatisfy({ $0.remote?.unplayable != nil }) {
+              Label("当前暂时无法播放这批歌曲，可换一批试试", systemImage: "info.circle")
+                .foregroundStyle(.secondary).font(.footnote)
+            } else {
+              PlayAllBar(songs: songs, playTitle: "播放全部")
+            }
+            SongList(songs: songs)
+          }
+        }.padding(20)
+      }.id(category + String(revision)).environment(\.queueSource, category + " · 风格推荐")
+    }
+    .sheet(isPresented: $selecting) { PickSongs(songs: songs) }
+    .onChange(of: cloud.account?.userID) { previous = []; listID = nil; selecting = false }
+    .task(id: "\(category)-\(revision)-\(cloud.account?.userID ?? "")") {
+      songs = []
+      remaining = []
+      failure = nil
+      do {
+        let batch = try await MusicTheme.picks(category, service: cloud.service, excluding: listID)
+        try Task.checkCancellation()
+        source = batch.name
+        listID = batch.id
+        let fresh = batch.songs.filter { !previous.contains($0.id) }
+        let candidates = fresh.isEmpty ? batch.songs : fresh
+        songs = Array(candidates.prefix(15))
+        remaining = Array(candidates.dropFirst(15))
+        if songs.isEmpty { failure = "这张歌单暂无歌曲，轻点换一批" }
+      } catch {
+        if !Task.isCancelled { failure = StreamDeck.describe(error) }
+      }
+    }
+  }
+}
+
+private struct PickSongs: View {
+  let songs: [Song]
+  @Environment(Player.self) private var player
+  @Environment(\.dismiss) private var dismiss
+  @State private var ids = Set<Int>()
+  @State private var adding = false
+  private var picked: [Song] { songs.filter { ids.contains($0.id) } }
+
+  var body: some View {
+    NavigationStack {
+      List(songs, selection: $ids) { song in
+        VStack(alignment: .leading) {
+          Text(song.title)
+          Text(song.artist).font(.caption).foregroundStyle(.secondary)
+        }.lineLimit(1)
+      }.environment(\.editMode, .constant(.active))
+        .navigationTitle("已选 \(ids.count) 首").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+          ToolbarItem(placement: .primaryAction) {
+            Button(ids.count == songs.count ? "取消全选" : "全选") {
+              ids = ids.count == songs.count ? [] : Set(songs.map(\.id))
+            }
+          }
+          ToolbarItemGroup(placement: .bottomBar) {
+            Button("加入队列") { player.enqueue(picked); dismiss() }.disabled(ids.isEmpty)
+            Spacer()
+            Button("添加到歌单") { adding = true }.disabled(ids.isEmpty)
+            Spacer()
+            Menu("下载") { DownloadMenuItem(songs: picked) }.disabled(ids.isEmpty)
+          }
+        }.sheet(isPresented: $adding) { AddToPlaylist(songs: picked) }
+    }
   }
 }

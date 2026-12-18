@@ -1,16 +1,9 @@
 import SwiftUI
 
-private actor CoverLoader {
-  static let shared = CoverLoader()
-  func load(_ id: Int) async -> UIImage? {
-    guard !Task.isCancelled else { return nil }
-    return await OnlineCatalog.shared.loadImage(id)
-  }
-}
-
 struct Artwork: View {
   var id: Int
   var radius: CGFloat = 12
+  var thumbnail = false
   @State private var loaded: (id: Int, image: UIImage)?
   var body: some View {
     let image = loaded?.id == id ? loaded?.image : OnlineCatalog.cachedImage(id)
@@ -31,10 +24,14 @@ struct Artwork: View {
           if attempt > 0 {
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
           }
-          if let image = await CoverLoader.shared.load(id), !Task.isCancelled {
+          guard !Task.isCancelled else { return }
+          let known = OnlineCatalog.shared.track(id)?.artwork != nil
+          if let image = await OnlineCatalog.shared.loadImage(id, thumbnail: thumbnail), !Task.isCancelled {
             loaded = (id, image)
             return
           }
+          // Hosts already have fallback and timeout handling. Only poll for missing metadata.
+          if known { return }
         }
       }
   }
@@ -51,6 +48,16 @@ struct SongList: View {
         if song != songs.last { Divider().padding(.leading, 64) }
       }
     }
+  }
+}
+
+struct PlaybackWaveform: View {
+  @Environment(Player.self) private var player
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  var body: some View {
+    Image(systemName: "waveform")
+      .symbolEffect(.variableColor, isActive: !reduceMotion && player.advancing)
+      .accessibilityLabel(player.waitingForNetwork ? "等待网络恢复" : player.buffering ? "缓冲中" : player.playing ? "正在播放" : "已暂停")
   }
 }
 
@@ -79,7 +86,7 @@ struct SongRow: View {
             RankChange(change: rankChange)
           }.frame(width: 28)
         }
-        Artwork(id: song.id, radius: 7).frame(width: 51, height: 51)
+        Artwork(id: song.id, radius: 7, thumbnail: true).frame(width: 51, height: 51)
         VStack(alignment: .leading, spacing: 3) {
           Text(song.title).font(.body.weight(.medium))
             .foregroundStyle(track?.unplayable != nil ? Color.secondary : (player.current == song ? .pink : .primary))
@@ -93,7 +100,7 @@ struct SongRow: View {
           Image(systemName: "heart.fill").foregroundStyle(.pink)
         }
         if player.current == song {
-          Image(systemName: "waveform").symbolEffect(.variableColor, isActive: player.playing)
+          PlaybackWaveform()
         } else {
           Text(song.sampleLength).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }

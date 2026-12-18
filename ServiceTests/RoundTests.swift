@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 
 @testable import MusicStudio
 
@@ -293,7 +294,10 @@ extension RoundTests {
     XCTAssertEqual(QualityPolicy.make(prefs: prefs, cellular: false, constrained: false).ladder, ["lossless", "exhigh", "standard"])
     let cell = QualityPolicy.make(prefs: prefs, cellular: true, constrained: false)
     XCTAssertEqual(cell.ladder.first, "exhigh")
-    XCTAssertFalse(cell.preloadsNext, "no cellular preload by default")
+    XCTAssertFalse(cell.allowsPreload(local: false), "no cellular preload by default")
+    XCTAssertTrue(cell.allowsPreload(local: true))
+    prefs.set(false, forKey: "preload.next")
+    XCTAssertFalse(QualityPolicy.make(prefs: prefs, cellular: true, constrained: false).allowsPreload(local: true))
     XCTAssertEqual(QualityPolicy.make(prefs: prefs, cellular: false, constrained: true).ladder, ["standard"])
   }
 
@@ -591,6 +595,7 @@ extension RoundTests {
     center.use(account: "111")
     XCTAssertNotNil(center.localResource(for: t.id), "A's downloads come back from disk")
     center.delete([t.id.rawID])
+    await center.flushIndex()
     XCTAssertNil(center.localResource(for: t.id))
     XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("u111/9001.mp3").path))
   }
@@ -1097,5 +1102,815 @@ extension RoundTests {
     XCTAssertTrue(cold.recommended.isEmpty && cold.daily.isEmpty && cold.liked.isEmpty)
     XCTAssertNil(cold.cacheLabel)
     XCTAssertTrue(cold.pending.isEmpty)
+  }
+}
+
+extension RoundTests {
+  func testOrderedIndexWritesAndImmediateSwitch() async throws {
+    let (center, dir, prefs, name) = tempCenter()
+    defer { try? FileManager.default.removeItem(at: dir); prefs.removePersistentDomain(forName: name) }
+    center.use(account: "111")
+    for i in 1...12 { try center.adopt(tempAudio(), track: track(String(i)), resource: nil) }
+    center.delete(["4", "7", "12"])
+    let ids = center.completed.map(\.id)
+    center.use(account: "222")
+    XCTAssertTrue(center.completed.isEmpty)
+    center.use(account: "111")
+    XCTAssertEqual(center.completed.map(\.id), ids)
+    center.delete(Set(ids))
+    await center.flushIndex()
+    let data = try Data(contentsOf: dir.appendingPathComponent("u111/index.json"))
+    XCTAssertTrue(try JSONDecoder().decode([DownloadRecord].self, from: data).isEmpty)
+  }
+
+  func testPauseBeforeDownloadURLArrives() async throws {
+    let (center, dir, prefs, name) = tempCenter()
+    defer { try? FileManager.default.removeItem(at: dir); prefs.removePersistentDomain(forName: name) }
+    prefs.set(false, forKey: DownloadCenter.wifiOnlyKey)
+    var started = false
+    center.resolve = { _ in
+      started = true
+      try await Task.sleep(for: .milliseconds(200))
+      throw URLError(.timedOut)
+    }
+    let songs = OnlineCatalog.shared.songs(for: [track("fixture-paused")])
+    XCTAssertEqual(center.enqueue(songs), 1)
+    await waitFor { started }
+    center.pause("fixture-paused")
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(center.jobs.first?.state, .paused)
+    center.cancel("fixture-paused")
+    XCTAssertTrue(center.jobs.isEmpty)
+  }
+}
+
+extension RoundTests {
+  func testWiFiOnlySuspendsActiveResolutionAndHonorsManualPause() async throws {
+    let (center, dir, prefs, name) = tempCenter()
+    defer { try? FileManager.default.removeItem(at: dir); prefs.removePersistentDomain(forName: name) }
+    let network = NetworkMonitor(monitoring: false)
+    center.isMetered = { network.expensive }
+    network.onCostChange = { [weak center] in center?.pump() }
+    network.update(.wifi)
+    var calls = 0
+    center.resolve = { _ in
+      calls += 1
+      try await Task.sleep(for: .milliseconds(300))
+      throw URLError(.timedOut)
+    }
+    let songs = OnlineCatalog.shared.songs(for: [track("fixture-wifi")])
+    XCTAssertEqual(center.enqueue(songs), 1)
+    await waitFor { calls == 1 }
+    network.update(.cellular, expensive: true)
+    XCTAssertEqual(center.jobs.first?.state, .waitingForWiFi)
+    network.update(.wifi)
+    await waitFor { calls == 2 }
+    XCTAssertEqual(center.active, 1)
+    center.pause("fixture-wifi")
+    network.update(.cellular, expensive: true)
+    network.update(.wifi)
+    try await Task.sleep(for: .milliseconds(350))
+    XCTAssertEqual(calls, 2)
+    XCTAssertEqual(center.jobs.first?.state, .paused)
+    center.cancel("fixture-wifi")
+  }
+
+  func testBluetoothOffsetOnlyAffectsBluetoothLyrics() throws {
+    let name = UUID().uuidString
+    let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+    defer { prefs.removePersistentDomain(forName: name) }
+    prefs.set(0.35, forKey: LyricSettings.offsetKey)
+    prefs.set(-0.2, forKey: LyricSettings.bluetoothKey)
+    let timing = LyricTiming(times: [1, 3.25], count: 2, interval: 0, duration: 10)
+    for bluetooth in [true, false] {
+      let offset = LyricSettings.offset(bluetooth: bluetooth, prefs: prefs)
+      XCTAssertEqual(offset, bluetooth ? 0.15 : 0.35, accuracy: 0.00001)
+      let target = try XCTUnwrap(timing.target(1, offset: offset))
+      XCTAssertEqual(timing.focus(at: target + offset), 1)
+    }
+  }
+}
+
+extension RoundTests {
+  func testQueueUndoAndSongCalibration() throws {
+    let name = UUID().uuidString
+    let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+    defer { prefs.removePersistentDomain(forName: name) }
+    let player = Player(prefs: prefs)
+    player.accountChanged()
+    player.volume = 0
+    let songs = makeSongs(4, base: 845000)
+    player.select(songs[1], in: songs, from: "测试专辑")
+    player.pauseIfPlaying()
+    player.seek(12.5)
+    player.calibrateSong(-0.347)
+    player.clearUpcoming()
+    XCTAssertEqual(player.queue.count, 2)
+    player.undoClear()
+    XCTAssertEqual(player.queue, songs)
+    player.clearQueue()
+    XCTAssertTrue(player.canRestoreClearedQueue)
+    player.undoClear()
+    XCTAssertFalse(player.playbackRequested)
+    XCTAssertEqual(player.current, songs[1])
+    XCTAssertEqual(player.queueSource, "测试专辑")
+    XCTAssertEqual(player.position, 12.5, accuracy: 0.01)
+    XCTAssertEqual(player.songOffset, -0.35, accuracy: 0.001)
+    player.move(1)
+    player.pauseIfPlaying()
+    XCTAssertEqual(player.songOffset, 0)
+    player.clearQueue()
+    player.accountChanged()
+    XCTAssertFalse(player.canRestoreClearedQueue)
+  }
+
+  func testAdaptiveTransitions() {
+    var t = TransitionSettings()
+    t.mode = .crossfade
+    t.adaptive = true
+    func overlap(_ length: Double, _ end: Double?, _ start: Double?, preview: Bool = false) -> Double {
+      t.overlap(outgoing: 180, incoming: length, lastWordEnd: end, firstWord: start, preview: preview)
+    }
+    XCTAssertEqual(overlap(200, 177, 2), 2)
+    XCTAssertEqual(overlap(200, 179.9, nil), 0)
+    XCTAssertEqual(overlap(25, nil, nil), 2.5)
+    XCTAssertEqual(overlap(200, nil, nil, preview: true), 0)
+    XCTAssertEqual(overlap(200, nil, nil), 6)
+    t.adaptive = false
+    XCTAssertEqual(overlap(200, 179.9, 1), 6)
+    XCTAssertEqual(overlap(4, nil, nil), 0)
+    XCTAssertEqual(overlap(15, nil, nil), 0)
+    XCTAssertEqual(overlap(16, nil, nil), 6)
+  }
+}
+
+extension RoundTests {
+  func testRadioPreservesOrderWithinRecentAndFreshGroups() {
+    let songs = makeSongs(5)
+    let order = RadioSelection.prioritize(songs, avoiding: [songs[2].id, songs[0].id])
+    XCTAssertEqual(order, [songs[1], songs[3], songs[4], songs[0], songs[2]])
+  }
+
+  func testDiskRefreshAndOffset() async throws {
+    let model = DiskPages()
+    let decoder = JSONDecoder()
+    let first = try decoder.decode(CloudDiskPage.self, from: Data(#"{"data":[{"songId":871001,"songName":"甲"},null],"hasMore":true}"#.utf8))
+    let second = try decoder.decode(CloudDiskPage.self, from: Data(#"{"data":[{"songId":871001,"songName":"甲"},{"songId":871002,"songName":"乙"}],"hasMore":false}"#.utf8))
+    await model.load { _ in first }
+    await model.load { offset in
+      XCTAssertEqual(offset, 2)
+      return second
+    }
+    XCTAssertEqual(model.skipped, 1)
+    XCTAssertEqual(model.songs.map(\.title), ["甲", "乙"])
+    await model.load(refresh: true) { _ in throw URLError(.timedOut) }
+    XCTAssertNotNil(model.failure)
+    XCTAssertTrue(model.retryRefresh)
+    XCTAssertEqual(model.songs.count, 2)
+    await model.load(refresh: true) { _ in
+      await model.load(refresh: true) { _ in second }
+      return first
+    }
+    XCTAssertNil(model.failure)
+    XCTAssertEqual(model.skipped, 0)
+    XCTAssertFalse(model.pager.more)
+    XCTAssertEqual(model.songs.count, 2)
+  }
+
+  func testPlaylistCollaboratorsAndLibraryAlbumSearch() {
+    var item = MusicTrack(id: track("872001").id, title: "歌曲", artist: "甲 / 乙", album: "春日",
+                          artwork: nil, durationMS: nil, isrc: nil)
+    item.artists = [ArtistRef(id: 1, name: "甲"), ArtistRef(id: 2, name: "乙"), ArtistRef(id: 0, name: "未知")]
+    item.albumID = 12
+    let index = PlaylistIndex([item, item])
+    XCTAssertEqual(index.artists.map(\.id), [1, 2])
+    XCTAssertEqual(index.albums.map(\.id), [12])
+    let songs = OnlineCatalog.shared.songs(for: [item])
+    XCTAssertEqual(LibrarySongs.match(songs + songs, query: " 春日 ").map(\.title), ["歌曲"])
+  }
+}
+
+extension RoundTests {
+  func testRadioTailStaysInQueueUntilRefill() async {
+    let songs = makeSongs(6, base: 886000)
+    let player = Player()
+    player.volume = 0
+    defer { player.pauseIfPlaying(); player.restoreQueue() }
+    player.startRoaming(songs[1], in: Array(songs.prefix(2)), source: "探索新歌", autoplay: false) {
+      Array(songs.dropFirst())
+    }
+    XCTAssertEqual(player.queueSource, "探索新歌")
+    XCTAssertFalse(player.playbackRequested)
+    player.skipRoaming(songs[1])
+    XCTAssertTrue(player.queue.contains(player.current))
+    await waitFor { player.current == songs[2] }
+    XCTAssertEqual(player.current, songs[2])
+    XCTAssertFalse(player.queue.contains(songs[1]))
+    XCTAssertEqual(player.queue.count, 5)
+  }
+}
+
+extension RoundTests {
+  func testLatestSearchWinsAndReturningKeepsPages() async {
+    let state = SearchResults()
+    let old = SearchResults.Request(term: "甲", category: "歌曲", owner: nil, retry: 0)
+    let new = SearchResults.Request(term: "乙", category: "歌曲", owner: nil, retry: 0)
+    await state.load(old) {
+      await state.load(new) { .init(songs: [track("901")], cursor: 1) }
+      return .init(songs: [track("900")])
+    }
+    XCTAssertEqual(state.page?.songs.first?.id.rawID, "901")
+    await state.append(new) { offset in
+      XCTAssertEqual(offset, 1)
+      return .init(songs: [track("902")], cursor: 2)
+    }
+    await state.load(new) { XCTFail("返回时不应重置列表"); return .init() }
+    XCTAssertEqual(state.page?.count, 2)
+    await state.append(new) { _ in
+      await state.load(old) { .init(songs: [track("903")], cursor: 1) }
+      await state.load(new) { .init(songs: [track("904")], cursor: 1) }
+      return .init(songs: [track("905")], cursor: 3)
+    }
+    XCTAssertEqual(state.page?.songs.map { $0.id.rawID }, ["904"])
+    XCTAssertFalse(state.loadingMore)
+  }
+
+  func testSearchPaginationRetryKeepsCursor() async {
+    let state = SearchResults()
+    let input = SearchResults.Request(term: "甲", category: "歌曲", owner: nil, retry: 0)
+    await state.load(input) { .init(songs: [track("906")], cursor: 2) }
+    await state.append(input) { _ in throw URLError(.timedOut) }
+    XCTAssertNotNil(state.moreFailure)
+    XCTAssertEqual(state.page?.count, 1)
+    await state.append(input) { offset in
+      XCTAssertEqual(offset, 2)
+      return .init(songs: [track("906"), track("907")], cursor: 4, more: false)
+    }
+    XCTAssertNil(state.moreFailure)
+    XCTAssertEqual(state.page?.count, 2)
+    XCTAssertEqual(state.page?.cursor, 4)
+  }
+
+  func testPlayNextBatchKeepsOrderAndCurrent() {
+    let player = Player()
+    player.volume = 0
+    let mode = player.mode
+    defer { player.setMode(mode) }
+    let songs = makeSongs(6, base: 887000)
+    player.setMode(.sequence)
+    player.select(songs[1], in: Array(songs.prefix(4)), from: "歌单")
+    player.pauseIfPlaying()
+    player.playNext([songs[3], songs[1], songs[4], songs[3], songs[0]])
+    XCTAssertEqual(player.queue, [songs[1], songs[3], songs[4], songs[0], songs[2]])
+    XCTAssertEqual(player.current, songs[1])
+    XCTAssertEqual(player.queueSource, "歌单")
+    XCTAssertFalse(player.playbackRequested)
+    let ordered = player.queue
+    player.setMode(.shuffle)
+    player.playNext([songs[5], songs[3]])
+    XCTAssertEqual(Array(player.queue.prefix(3)), [songs[1], songs[5], songs[3]])
+    player.setMode(.sequence)
+    XCTAssertEqual(player.queue, ordered + [songs[5]])
+  }
+}
+
+extension RoundTests {
+  func testCoverThumbnailPixelBudget() throws {
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    let data = UIGraphicsImageRenderer(size: CGSize(width: 1200, height: 600), format: format).pngData { ctx in
+      UIColor.red.setFill()
+      ctx.fill(CGRect(x: 0, y: 0, width: 1200, height: 600))
+    }
+    let small = try XCTUnwrap(OnlineCatalog.decodeCover(data, size: 160)?.cgImage)
+    XCTAssertEqual(small.width, 160)
+    XCTAssertEqual(small.height, 80)
+    XCTAssertEqual(OnlineCatalog.decodeCover(data, size: 600)?.cgImage?.width, 600)
+    XCTAssertNil(OnlineCatalog.decodeCover(Data(), size: 160))
+  }
+
+  func testLeavingCoverCancelsUnusedFetchWithoutHostPenalty() async {
+    let probe = Probe()
+    let net = CoverNetwork(limit: 1, hedgeDelay: .seconds(5), fetch: cover(probe, slow: [hosts[0]]))
+    let list = hosts
+    let request = Task { await net.data(key: "gone", hosts: list) { URL(string: "https://" + $0) } }
+    for _ in 0..<100 {
+      if await net.started > 0 { break }
+      try? await Task.sleep(for: .milliseconds(10))
+    }
+    request.cancel()
+    let result = await request.value
+    XCTAssertNil(result)
+    let order = await net.ordered(list)
+    XCTAssertEqual(order, list)
+    let started = await net.started
+    XCTAssertEqual(started, 1)
+  }
+
+  func testLeavingOneCoverKeepsOtherReader() async {
+    let probe = Probe()
+    let net = CoverNetwork(fetch: cover(probe, delay: .milliseconds(300)))
+    let list = hosts
+    let first = Task { await net.data(key: "shared", hosts: list) { URL(string: "https://" + $0) } }
+    let second = Task { await net.data(key: "shared", hosts: list) { URL(string: "https://" + $0) } }
+    try? await Task.sleep(for: .milliseconds(80))
+    first.cancel()
+    let firstResult = await first.value
+    let secondResult = await second.value
+    XCTAssertNil(firstResult)
+    XCTAssertNotNil(secondResult)
+    let started = await net.started
+    XCTAssertEqual(started, 1)
+  }
+
+  func testCatalogSkipsWritingRepeatedViews() async throws {
+    let name = UUID().uuidString
+    let file = URL.temporaryDirectory.appendingPathComponent(name + ".json")
+    let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+    defer { prefs.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: file) }
+    let item = track("9501")
+    try JSONEncoder().encode([item]).write(to: file)
+    let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+    try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: file.path)
+    let catalog = OnlineCatalog(defaults: prefs, file: file)
+    for _ in 0..<50 { _ = catalog.songs(for: [item]) }
+    try await Task.sleep(for: .milliseconds(1250))
+    XCTAssertEqual(try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, stamp)
+    var richer = item
+    richer.albumID = 123
+    _ = catalog.song(for: richer)
+    await waitFor(4) { OnlineCatalog(defaults: prefs, file: file).track(-9501)?.albumID == 123 }
+    XCTAssertEqual(OnlineCatalog(defaults: prefs, file: file).track(-9501)?.albumID, 123)
+  }
+}
+
+extension RoundTests {
+  func testLibraryShelfOrderAndAccountIsolation() throws {
+    let name = UUID().uuidString
+    let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+    defer { prefs.removePersistentDomain(forName: name) }
+    let first = LibraryShelf(owner: "u1", defaults: prefs)
+    let album = ShelfItem.album(CloudAlbum(id: 8, name: "专辑"))
+    let artist = ShelfItem.artist(CloudArtist(id: 8, name: "艺人"))
+    let list = ShelfItem.list(CloudList(id: 8, name: "歌单"))
+    let merged = LibraryShelf.merged([[album, list], [artist], [album]])
+    XCTAssertEqual(merged.map(\.id), ["album/8","artist/8","list/8"])
+    first.observe(merged.map(\.id), complete: true)
+    first.observe(["song/netease/-2", list.id], complete: false)
+    XCTAssertEqual(first.order, ["song/netease/-2", album.id, artist.id, list.id])
+    first.setPins([album.id, artist.id, list.id, album.id], on: true)
+    first.move(IndexSet(integer: 1), to: 0, visible: [album.id, list.id])
+    let again = LibraryShelf(owner: "u1", defaults: prefs)
+    XCTAssertEqual(again.arranged(merged, pinned: true).map(\.id), [list.id, artist.id, album.id])
+    again.setPins([artist.id, list.id], on: false)
+    XCTAssertEqual(again.pins, [album.id])
+    XCTAssertTrue(LibraryShelf(owner: "u2", defaults: prefs).pins.isEmpty)
+    XCTAssertTrue(LibraryShelf(owner: "guest", defaults: prefs).order.isEmpty)
+  }
+
+  func testLibrarySongIndexPartialAndColdRestore() throws {
+    let name = UUID().uuidString
+    let prefs = try XCTUnwrap(UserDefaults(suiteName: name))
+    defer { prefs.removePersistentDomain(forName: name) }
+    let shelf = LibraryShelf(owner: "u1", defaults: prefs)
+    let songs = OnlineCatalog.shared.songs(for: [track("832901"),track("832902")])
+    shelf.observe(["list/9","album/3"], complete: true)
+    shelf.update("list/9", songs: songs, complete: true)
+    shelf.update("album/3", songs: songs, complete: true)
+    shelf.update("album/3", songs: [songs[1]], complete: false)
+    XCTAssertTrue(shelf.retry.contains("album/3"))
+    XCTAssertEqual(shelf.indexed["album/3"]?.count, 2)
+    XCTAssertEqual(LibrarySongs.match(shelf.indexed.values.flatMap { $0 }, query: "").count, 2)
+    shelf.saveIndex()
+    let restored = LibraryShelf(owner: "u1", defaults: prefs)
+    restored.restoreIndex()
+    XCTAssertEqual(restored.indexed["list/9"], songs)
+    XCTAssertEqual(restored.indexed["album/3"]?.count, 2)
+    XCTAssertTrue(restored.retry.contains("album/3"))
+    restored.failed("list/9")
+    restored.update("album/3", songs: songs, complete: true)
+    restored.saveIndex()
+    let afterFailure = LibraryShelf(owner: "u1", defaults: prefs)
+    afterFailure.restoreIndex()
+    XCTAssertEqual(afterFailure.indexed["list/9"], songs)
+    XCTAssertEqual(afterFailure.retry, ["list/9"])
+    restored.observe([], complete: false)
+    XCTAssertNotNil(restored.indexed["list/9"])
+    restored.observe([], complete: true)
+    XCTAssertTrue(restored.indexed.isEmpty)
+    let other = LibraryShelf(owner: "u2", defaults: prefs)
+    other.restoreIndex()
+    XCTAssertTrue(other.indexed.isEmpty)
+  }
+}
+
+extension RoundTests {
+  func testThemeOrderCoversEveryHour() {
+    for hour in 0..<24 {
+      let themes = MusicTheme.ordered(hour: hour)
+      XCTAssertEqual(themes.count, 6)
+      XCTAssertEqual(Set(themes.map(\.id)), Set(MusicTheme.scenes.map(\.id)))
+    }
+    XCTAssertEqual(MusicTheme.ordered(hour: 7).first?.id, "清晨")
+    XCTAssertEqual(MusicTheme.ordered(hour: 0).first?.id, "夜晚")
+  }
+
+  func testRadioChannelsPreserveSavedIndices() {
+    for index in -1...4 { XCTAssertNil(RadioSelection.category(index)) }
+    XCTAssertEqual(RadioSelection.standard[3], "心动模式")
+    XCTAssertEqual(RadioSelection.standard[4], "我喜欢的音乐")
+    let themes = MusicTheme.scenes.map(\.id) + MusicTheme.styles
+    XCTAssertEqual((5..<(5 + themes.count)).compactMap(RadioSelection.category), themes)
+    XCTAssertNil(RadioSelection.category(5 + themes.count))
+  }
+}
+
+extension RoundTests {
+  private func comment(_ id: Int64) throws -> ThreadComment {
+    try JSONDecoder().decode(ThreadComment.self, from: Data("{\"commentId\":\(id)}".utf8))
+  }
+
+  func testReplyPagesDeduplicateAndStopOnStaleCursor() throws {
+    var feed = CommentFeed()
+    let root = try comment(1), a = try comment(2), b = try comment(3)
+    feed.append(.init(comments: [root, a, a], total: 0, more: true, cursor: "9"), requiresCursor: true, parentID: 1)
+    XCTAssertEqual(feed.items.map(\.id), [2])
+    XCTAssertTrue(feed.more)
+    feed.append(.init(comments: [a], total: 0, more: true, cursor: "8"), requiresCursor: true, parentID: 1)
+    XCTAssertTrue(feed.more)
+    feed.append(.init(comments: [a, b], total: 0, more: true, cursor: "8"), requiresCursor: true, parentID: 1)
+    XCTAssertEqual(feed.items.map(\.id), [2, 3])
+    XCTAssertFalse(feed.more)
+  }
+
+  func testCommentsLocalChangesSurvivePageOverlap() throws {
+    var feed = CommentFeed()
+    let root = try comment(1), reply = try comment(2)
+    feed.append(.init(comments: [root], total: 1, more: true, cursor: nil), requiresCursor: false)
+    feed.posted(reply, target: 1, insert: true)
+    XCTAssertEqual(feed.items.first?.id, 2)
+    XCTAssertEqual(feed.items.last?.replies, 1)
+    feed.remove(2)
+    feed.adjustReplies(1, by: -1)
+    feed.append(.init(comments: [root, reply], total: 1, more: false, cursor: nil), requiresCursor: false)
+    XCTAssertEqual(feed.items.map(\.id), [1])
+    XCTAssertEqual(feed.items.first?.replies, 0)
+    XCTAssertEqual(feed.total, 1)
+  }
+}
+
+extension RoundTests {
+  func testFloorOmitsOnlyDuplicateRootQuote() throws {
+    func decode(_ json: String) throws -> ThreadComment {
+      try JSONDecoder().decode(ThreadComment.self, from: Data(json.utf8))
+    }
+    let parent = try decode(#"{"commentId":1,"user":{"userId":4},"content":"原文"}"#)
+    let direct = try decode(#"{"commentId":2,"beReplied":[{"user":{"userId":4},"content":"原文"}]}"#)
+    let nested = try decode(#"{"commentId":3,"beReplied":[{"user":{"userId":4},"content":"补充"}]}"#)
+    XCTAssertNil(direct.visibleQuote(under: parent))
+    XCTAssertEqual(direct.visibleQuote(under: nil)?.content, "原文")
+    XCTAssertEqual(nested.visibleQuote(under: parent)?.content, "补充")
+  }
+}
+
+extension RoundTests {
+  func testAlbumOrderingAndDiscNormalization() throws {
+    let rows = try JSONDecoder().decode([CloudSong].self, from: Data(#"""
+      [{"id":3,"cd":2,"no":"1","al":{"id":5}},
+       {"id":2,"cd":"CD 01","no":2,"al":{"id":5}},
+       {"id":1,"disc":"Disc 1","position":"1","al":{"id":5}}]
+      """#.utf8))
+    let tracks = AlbumDisc.ordered(rows.map(\.track))
+    XCTAssertEqual(tracks.map(\.id.rawID), ["1", "2", "3"])
+    XCTAssertTrue(TransitionSettings.continuesAlbum(tracks[0], tracks[1]))
+    XCTAssertTrue(TransitionSettings.continuesAlbum(tracks[1], tracks[2]))
+    var next = tracks[2]
+    next.disc = "CD 3"
+    XCTAssertFalse(TransitionSettings.continuesAlbum(tracks[1], next))
+    next.disc = "2"
+    next.trackNumber = 3
+    XCTAssertTrue(TransitionSettings.continuesAlbum(tracks[1], next))
+  }
+
+  func testIncompleteAlbumRetainsPublisherOrder() throws {
+    let rows = try JSONDecoder().decode([CloudSong].self, from: Data(#"""
+      [{"id":1,"cd":"B","no":2},{"id":2,"cd":"B"},{"id":3,"cd":"B","no":1},
+       {"id":4,"cd":"A","no":2},{"id":5,"cd":"A","no":2},{"id":6,"cd":"A","no":1}]
+      """#.utf8))
+    let tracks = rows.map(\.track)
+    XCTAssertEqual(AlbumDisc.ordered(tracks).map(\.id), tracks.map(\.id))
+  }
+}
+
+extension RoundTests {
+  func testWordLyricsKeepPlainCreditsWithoutDuplicates() {
+    let lyrics = RichLyrics.build(lrc: "[00:00]作曲：甲\n[00:01]作词：乙\n[00:03]春",
+                                  yrc: "[0,1000](0,1000,0)作曲：甲\n[3000,500](3000,500,0)春",
+                                  translation: nil, romaji: nil)
+    XCTAssertEqual(lyrics.credits, [.init(role: "作曲", names: "甲"), .init(role: "作词", names: "乙")])
+    XCTAssertEqual(lyrics.lines.map(\.text), ["春"])
+    XCTAssertTrue(lyrics.hasWords)
+  }
+}
+
+extension RoundTests {
+  func testQueueBatchMovesAndUndoKeepPlaybackPosition() {
+    let player = Player()
+    player.volume = 0
+    let mode = player.mode
+    defer { player.setMode(mode) }
+    player.setMode(.sequence)
+    let songs = makeSongs(6, base: 901000)
+    player.select(songs[2], in: songs, from: "队列测试")
+    player.pauseIfPlaying()
+    player.seek(27)
+    player.moveToEnd([songs[4].id, songs[0].id, songs[2].id])
+    XCTAssertEqual(player.queue, [1,2,3,5,0,4].map { songs[$0] })
+    XCTAssertEqual(player.queueUndoTitle, "撤销排序")
+    player.undoQueueEdit()
+    XCTAssertEqual(player.queue, songs)
+    player.playNext([songs[0], songs[5]])
+    XCTAssertEqual(player.queue, [1,2,0,5,3,4].map { songs[$0] })
+    player.undoQueueEdit()
+    XCTAssertEqual(player.queue, songs)
+    XCTAssertEqual(player.current, songs[2])
+    XCTAssertEqual(player.position, 27, accuracy: 0.01)
+    XCTAssertEqual(player.queueSource, "队列测试")
+    XCTAssertFalse(player.playbackRequested)
+    XCTAssertNil(player.queueUndoTitle)
+  }
+
+  func testRemoveUndoDoesNotInterruptReplacementTrack() {
+    let player = Player()
+    player.volume = 0
+    let mode = player.mode
+    defer { player.setMode(mode) }
+    player.setMode(.sequence)
+    let songs = makeSongs(5, base: 902000)
+    player.select(songs[1], in: songs)
+    player.pauseIfPlaying()
+    player.remove([songs[1].id, songs[2].id])
+    XCTAssertEqual(player.current, songs[3])
+    XCTAssertEqual(player.queueUndoTitle, "撤销移除")
+    player.seek(19)
+    player.remove([songs[2].id])
+    player.undoQueueEdit()
+    XCTAssertEqual(player.current, songs[3])
+    XCTAssertEqual(player.position, 19, accuracy: 0.01)
+    XCTAssertEqual(player.queue, songs)
+    XCTAssertFalse(player.playbackRequested)
+  }
+
+  func testQueueUndoRestoresShuffleAndRespectsAccountChange() {
+    let player = Player()
+    player.volume = 0
+    let mode = player.mode
+    defer { player.setMode(mode) }
+    let songs = makeSongs(5, base: 903000)
+    player.setMode(.sequence)
+    player.select(songs[2], in: songs)
+    player.pauseIfPlaying()
+    player.setMode(.shuffle)
+    let shuffled = player.queue
+    player.remove([songs[3].id])
+    player.undoQueueEdit()
+    XCTAssertEqual(player.queue, shuffled)
+    player.setMode(.sequence)
+    XCTAssertEqual(player.queue, songs)
+    player.reorder(IndexSet(integer: 3), to: 5)
+    XCTAssertNotNil(player.queueUndoTitle)
+    player.accountChanged()
+    XCTAssertNil(player.queueUndoTitle)
+  }
+}
+
+extension RoundTests {
+  func testPendingDownloadsSurviveRelaunchAndSwitch() async throws {
+    let (center, dir, prefs, name) = tempCenter()
+    defer { try? FileManager.default.removeItem(at: dir); prefs.removePersistentDomain(forName: name) }
+    center.use(account: "12")
+    center.isConnected = { false }
+    var unavailable = track("9133")
+    unavailable.unplayable = "暂不可用"
+    let songs = OnlineCatalog.shared.songs(for: [track("9131"), track("9132"), unavailable])
+    XCTAssertEqual(center.enqueue(songs), 2)
+    center.pause("9132")
+    await center.flushIndex()
+    let fresh = DownloadCenter(base: dir, prefs: prefs)
+    fresh.isMetered = { false }
+    var calls = [String]()
+    fresh.resolve = { id in calls.append(id.rawID); throw URLError(.timedOut) }
+    fresh.use(account: "13")
+    XCTAssertTrue(fresh.jobs.isEmpty)
+    fresh.use(account: "12", offlineOnly: true)
+    XCTAssertEqual(fresh.jobs.map(\.state), [.waitingForNetwork, .paused, .failed("暂不可用")])
+    fresh.use(account: "12")
+    await waitFor { !calls.isEmpty }
+    XCTAssertEqual(calls, ["9131"])
+    fresh.clearFailed()
+    fresh.cancel("9132")
+    await fresh.flushIndex()
+    fresh.use(account: nil)
+    fresh.use(account: "12")
+    XCTAssertTrue(fresh.jobs.isEmpty)
+  }
+
+  func testDownloadDisconnectedAndBatchPause() async throws {
+    let (center, dir, prefs, name) = tempCenter()
+    defer { try? FileManager.default.removeItem(at: dir); prefs.removePersistentDomain(forName: name) }
+    let network = NetworkMonitor(monitoring: false)
+    network.update(.wifi)
+    center.isConnected = { network.connected }
+    center.isMetered = { network.expensive }
+    network.onCostChange = { [weak center] in center?.pump() }
+    var calls = 0
+    center.resolve = { _ in
+      calls += 1
+      try await Task.sleep(for: .milliseconds(200))
+      throw URLError(.cancelled)
+    }
+    center.enqueue(makeSongs(4, base: 912000))
+    await waitFor { calls == 2 }
+    network.update(.offline)
+    XCTAssertTrue(center.jobs.allSatisfy { $0.state == .waitingForNetwork })
+    center.pause(center.jobs[0].id)
+    network.update(.cellular, expensive: true)
+    XCTAssertEqual(center.jobs[1].state, .waitingForWiFi)
+    network.update(.wifi)
+    await waitFor { calls == 4 }
+    XCTAssertEqual(center.jobs[0].state, .paused)
+    center.pauseAll()
+    try await Task.sleep(for: .milliseconds(250))
+    XCTAssertTrue(center.jobs.allSatisfy { $0.state == .paused })
+    XCTAssertEqual(calls, 4)
+    await center.flushIndex()
+  }
+
+  func testDownloadTruncatedFileIsNotPlayable() async throws {
+    let (center, dir, prefs, name) = tempCenter()
+    defer { try? FileManager.default.removeItem(at: dir); prefs.removePersistentDomain(forName: name) }
+    let t = track("9139")
+    let r = try center.adopt(try tempAudio(), track: t, resource: nil)
+    await center.flushIndex()
+    let file = center.folder.appendingPathComponent(r.file)
+    try Data([0]).write(to: file)
+    XCTAssertNil(center.localResource(for: t.id))
+    XCTAssertTrue(DownloadCenter(base: dir, prefs: prefs).records.isEmpty)
+  }
+}
+
+extension RoundTests {
+  func testDownloadFilterAndOrder() {
+    let records = [2, 10, 21].map { id in
+      DownloadRecord(track: track(String(id)), file: "audio", level: nil, format: nil,
+                     size: id, date: Date(timeIntervalSince1970: Double(100 - id)))
+    }
+    XCTAssertEqual(DownloadOrder.largest.results(records, query: " T2 ").map(\.id), ["21", "2"])
+    XCTAssertEqual(DownloadOrder.title.results(records.reversed(), query: "a").map(\.id), ["2", "10", "21"])
+    XCTAssertEqual(DownloadOrder.recent.results(records, query: "").first?.id, "2")
+  }
+
+  func testStorageRescansEvictedAudioAndExpiresLyrics() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cache = ListeningCache(root: dir)
+    await cache.store(Data([1, 2]), "x", .audio, key: "a", version: 0)
+    await cache.store(Data([3]), "x", .lyrics, key: "l", version: 0)
+    let initial = await cache.usage("x")
+    XCTAssertEqual(initial.lyrics, 1)
+    let later = await cache.usage("x", now: Date().addingTimeInterval(8 * 86400))
+    XCTAssertEqual(later.audio, 2)
+    XCTAssertEqual(later.lyrics, 0)
+    try FileManager.default.removeItem(at: dir)
+    let evicted = await cache.usage("x")
+    XCTAssertEqual(evicted.audio, 0)
+  }
+}
+
+extension RoundTests {
+  func testRemovingSearchResultsKeepsHiddenDownloads() async throws {
+    let (center, dir, prefs, name) = tempCenter()
+    defer { try? FileManager.default.removeItem(at: dir); prefs.removePersistentDomain(forName: name) }
+    center.use(account: "111")
+    for id in ["2", "21", "10"] {
+      try center.adopt(try tempAudio(), track: track(id), resource: nil)
+    }
+    let visible = DownloadOrder.title.results(center.records, query: "t2")
+    let file = try XCTUnwrap(center.localResource(for: track("2").id)?.url)
+    try FileManager.default.removeItem(at: file)
+    XCTAssertEqual(center.delete(Set(visible.map(\.id))), 0)
+    await center.flushIndex()
+    XCTAssertEqual(center.records.map(\.id), ["10"])
+    XCTAssertNotNil(center.localResource(for: track("10").id))
+  }
+}
+
+extension RoundTests {
+  func testLyricFragments() throws {
+    let font = UIFont.systemFont(ofSize: 28, weight: .bold)
+    let mixed = try XCTUnwrap(LyricFragment.wrap("Wi", font: font, width: 200).first)
+    XCTAssertGreaterThan(mixed.progress(at: 1), 0.65)
+    let text = "等到🌇落下，I will follow the light 👨‍👩‍👧‍👦"
+    let fragments = LyricFragment.wrap(text, font: font, width: 135)
+    XCTAssertGreaterThan(fragments.count, 2)
+    XCTAssertEqual(fragments.map(\.text).joined(), text)
+    for piece in fragments {
+      XCTAssertEqual(piece.edges.count, piece.text.count + 1)
+      XCTAssertEqual(piece.progress(at: Double(piece.start)), 0)
+      XCTAssertEqual(piece.progress(at: Double(piece.start + piece.text.count)), 1)
+      XCTAssertGreaterThan(piece.edges.last ?? 0, 0)
+    }
+  }
+
+  func testLyricAnchors() {
+    let lines = ["Intro", "小巷里风吹过的声音，像一首很长很长的歌", "尾声"]
+    let rich = lines.enumerated().map { LyricLine(time: Double($0.offset), text: $0.element,
+      translation: $0.offset == 1 ? "A long line of translated lyrics in narrow space" : nil,
+      romaji: $0.offset == 1 ? "romaji" : nil) }
+    let layout = LyricLayout(.init(lines: lines, extras: rich, width: 230, size: 1.25, translation: true, romaji: true))
+    XCTAssertGreaterThan(layout.rows[1].main.count, 1)
+    XCTAssertGreaterThan(layout.rows[1].translated.count, 1)
+    XCTAssertEqual(layout.rows[1].reading.count, 1)
+    XCTAssertGreaterThan(layout.rows[1].height, layout.rows[0].height * 2)
+    for (i, row) in layout.rows.enumerated() {
+      XCTAssertEqual(layout.nearest(row.anchor), i)
+      XCTAssertGreaterThan(row.anchor, row.top)
+      XCTAssertLessThan(row.anchor, row.top + row.height)
+    }
+    XCTAssertEqual(layout.nearest(-500), 0)
+    XCTAssertEqual(layout.nearest(5000), 2)
+  }
+
+  func testTallLyricCanBeReadToTheEnd() throws {
+    let layout = LyricLayout(.init(lines: [String(repeating: "很长的歌词", count: 12)], extras: nil,
+                                  width: 200, size: 1.25, translation: false, romaji: false))
+    let row = try XCTUnwrap(layout.rows.first)
+    XCTAssertEqual(layout.focusPoint(0, height: 200, progress: 0), 60, accuracy: 0.1)
+    XCTAssertEqual(layout.focusPoint(0, height: 200, progress: 1), row.height - 80, accuracy: 0.1)
+    XCTAssertEqual(layout.restingPoint(5000, height: 200), row.height - 80, accuracy: 0.1)
+    XCTAssertEqual(layout.restingPoint(-100, height: 200), 60, accuracy: 0.1)
+  }
+
+  func testCloseLyricsDoNotShareOneTranslation() {
+    let lyrics = RichLyrics.build(lrc: "[00:01.00]一\n[00:01.32]二", yrc: nil,
+      translation: "[00:01.30]Two", romaji: "[00:01.00]yi\n[00:01.32]er")
+    XCTAssertNil(lyrics.lines[0].translation)
+    XCTAssertEqual(lyrics.lines[1].translation, "Two")
+    XCTAssertEqual(lyrics.lines.map(\.romaji), ["yi", "er"])
+  }
+
+  func testWordTimingPreservesParenthesesAndInteriorSpaces() throws {
+    let line = try XCTUnwrap(RichLyrics.build(lrc: nil,
+      yrc: "[1000,2000](1000,1000,0)  Hi (live) (2000,1000,0)there", translation: nil, romaji: nil).lines.first)
+    XCTAssertEqual(line.text, "Hi (live) there")
+    XCTAssertEqual(line.words?.map(\.text).joined(), line.text)
+    XCTAssertEqual(try XCTUnwrap(line.sweep(at: 2)), 10.0 / 15, accuracy: 0.001)
+  }
+}
+
+extension RoundTests {
+  func testPlaylistOrderSurvivesFilteringAndRefresh() {
+    let songs = makeSongs(12, base: 923000)
+    var rows = CloudPlaylist.Rows()
+    rows.replace(songs.reversed().compactMap(\.remote))
+    rows.sort = .title
+    rows.filter = "1"
+    XCTAssertEqual(rows.visible.map(\.title), ["1", "10", "11", "12"])
+    XCTAssertEqual(rows.ordered.count, songs.count)
+    rows.replace([songs[10], songs[2], songs[0]].compactMap(\.remote))
+    XCTAssertEqual(rows.durationMS, 600_000)
+    XCTAssertEqual(rows.visible.map(\.title), ["1", "11"])
+    XCTAssertEqual(rows.visibleIDs, [songs[0].id, songs[10].id])
+    rows.sort = .original
+    XCTAssertEqual(rows.visible.map(\.title), ["11", "1"])
+    rows.filter = ""
+    XCTAssertEqual(rows.visible, rows.original)
+    rows.replace([])
+    XCTAssertTrue(rows.visibleIDs.isEmpty)
+  }
+}
+
+extension RoundTests {
+  func testOfflineAccountDoesNotSilentlyChangeFavorites() {
+    let center = DownloadCenter.shared
+    let player = Player()
+    let song = makeSongs(1, base: 934122)[0]
+    let old = center.owner
+    let offline = center.offlineOnly
+    defer { center.use(account: old == "guest" ? nil : String(old.dropFirst()), offlineOnly: offline) }
+    center.use(account: "934122", offlineOnly: true)
+    player.like(song)
+    XCTAssertFalse(player.favorites.contains(song.id))
+    XCTAssertTrue(player.notice?.contains("联网") == true)
+  }
+}
+
+extension RoundTests {
+  func testSoundOneNewsValidation() throws {
+    let json = #"{"schema":1,"version":"0.1.15","build":16,"notes":"更新","announcements":[{"id":"a","title":"标题","body":"内容"}]}"#
+    let news = try SoundOneNews.parse(Data(json.utf8))
+    XCTAssertEqual(news.announcements.first?.title, "标题")
+    XCTAssertThrowsError(try SoundOneNews.parse(Data(json.replacingOccurrences(of: "schema\":1", with: "schema\":2").utf8)))
+    XCTAssertThrowsError(try SoundOneNews.parse(Data(json.replacingOccurrences(of: "[{", with: #"[{"id":"a","title":"重复","body":"内容"},{"#).utf8)))
   }
 }

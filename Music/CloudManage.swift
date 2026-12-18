@@ -19,7 +19,7 @@ struct CloudPlaylistDetail: Sendable {
 extension CloudService {
   /// Full playlist detail. Large playlists return only part of their songs inline, so the
   /// rest are filled from the complete ID list in batches.
-  func playlistDetail(_ id: Int64) async throws -> CloudPlaylistDetail {
+  func playlistDetail(_ id: Int64, previewLimit: Int? = nil) async throws -> CloudPlaylistDetail {
     struct Reply: Decodable {
       struct Ref: Decodable {
         let id: Int64
@@ -49,7 +49,7 @@ extension CloudService {
       let playlist: List?
       let privileges: [CloudPrivilege]?
     }
-    var bytes = try await signed("/api/v6/playlist/detail", ["id": id, "n": 1000, "s": 8], needsLogin: false)
+    var bytes = try await signed("/api/v6/playlist/detail", ["id": id, "n": previewLimit ?? 1000, "s": 8], needsLogin: false)
     try check(bytes)
     bytes = Self.dropNullDuplicates(bytes, key: "updateFrequency")
     let reply = try JSONDecoder().decode(Reply.self, from: bytes)
@@ -71,7 +71,9 @@ extension CloudService {
     let rights = Dictionary(
       (reply.privileges ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     var tracks = (p.tracks ?? []).map { song in rights[song.id].map { $0.apply(song.track) } ?? song.track }
-    let ids = (p.trackIds ?? []).map(\.id)
+    let refs = p.trackIds ?? []
+    let ids = refs.prefix(previewLimit ?? refs.count).map(\.id)
+    if let previewLimit { tracks = Array(tracks.prefix(previewLimit)) }
     let have = Set(tracks.compactMap { Int64($0.id.rawID) })
     let missing = ids.filter { !have.contains($0) }
     if !missing.isEmpty {

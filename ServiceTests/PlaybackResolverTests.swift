@@ -1,4 +1,5 @@
 import AVFoundation
+import MediaPlayer
 import XCTest
 
 @testable import MusicStudio
@@ -1032,7 +1033,7 @@ extension PlaybackResolverTests {
       PlaybackResource(url: url, quality: .high, expiresAt: nil, isPreview: false, level: "exhigh")
     }
     deck.volume = 0
-    if album { deck.enableAlbumQueue() }
+    if album { deck.enableContinuousQueue() }
     deck.preload()
     return deck
   }
@@ -1201,10 +1202,17 @@ extension PlaybackResolverTests {
 }
 
 extension PlaybackResolverTests {
-  func testAlbumQueue() async throws {
+  func testAlbumQueue() async throws { try await checkAlbumQueue(.crossfade) }
+  func testAutoMixAlbumQueue() async throws { try await checkAlbumQueue(.autoMix) }
+
+  private func checkAlbumQueue(_ transition: TransitionSettings.Mode) async throws {
     try await withPlayer { player, _, calls in
       let prefs = UserDefaults.musicPreferences
       prefs.set(true, forKey: "preload.next")
+      let keep = prefs.object(forKey: "transition.album")
+      defer { prefs.set(keep, forKey: "transition.album") }
+      prefs.set(true, forKey: "transition.album")
+      prefs.set(transition.rawValue, forKey: "transition.mode")
       let songs = OnlineCatalog.shared.songs(for: (1...3).map { i in
         var t = track("fixture-album-\(i)", artwork: URL(fileURLWithPath: "/fixture-cover"))
         t.albumID = 9800
@@ -1265,5 +1273,986 @@ extension PlaybackResolverTests {
       lrc: "[00:01]甲\n[00:05]乙\n[00:08]丙\n[00:15]丁\n[00:21]戊\n[00:30]己",
       yrc: "[1000,800]甲\n[5000,800]乙\n[8000,800]丙", translation: nil, romaji: nil)
     XCTAssertEqual(lyrics.lines.map(\.time), [1, 5, 8, 15, 21, 30])
+  }
+}
+
+extension PlaybackResolverTests {
+  func testSustainedMissingOutputReactivatesOnceAndStopsIfStillMissing() async throws {
+    try await withPlayer { player, songs, calls in
+      var activations = 0
+      var connected = false
+      player.activateSession = { activations += 1; connected = activations == 2 }
+      player.outputState = { (connected ? .bluetooth : .none, false) }
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      let now = ContinuousClock.now
+      player.volume = 0.1
+      defer { player.volume = 0 }
+      player.checkOutput(now: now)
+      player.checkOutput(now: now.advanced(by: .seconds(1)))
+      XCTAssertEqual(activations, 1)
+      player.checkOutput(now: now.advanced(by: .seconds(4)))
+      XCTAssertEqual(activations, 2)
+      XCTAssertTrue(player.playing)
+      connected = false
+      player.checkOutput(now: now.advanced(by: .seconds(5)))
+      player.checkOutput(now: now.advanced(by: .seconds(9)))
+      XCTAssertFalse(player.playbackRequested)
+      XCTAssertEqual(activations, 2)
+      XCTAssertEqual(calls.ids, ["971"])
+    }
+  }
+
+  func testOrdinaryQueueSurvivesPathChangeAndBackground() async throws {
+    try await withPlayer { player, songs, calls in
+      UserDefaults.musicPreferences.set(true, forKey: "preload.next")
+      let network = NetworkMonitor(monitoring: false)
+      network.onRestore = { player.pathRestored() }
+      network.update(.wifi)
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      player.seek(player.duration - 8)
+      await until(4) { player.debugQueued }
+      XCTAssertTrue(player.debugQueued)
+      player.background = true
+      network.update(.cellular, expensive: true)
+      network.update(.offline)
+      network.update(.wifi)
+      player.seek(player.duration - 1)
+      await until(5) { player.current == songs[1] && player.advancing }
+      player.background = false
+      player.foregrounded()
+      XCTAssertEqual(player.debugQueueTransfers, 1)
+      XCTAssertEqual(player.current, songs[1])
+      XCTAssertTrue(player.advancing)
+      XCTAssertEqual(calls.ids, ["971", "972"])
+      player.pauseIfPlaying()
+      network.update(.cellular, expensive: true)
+      XCTAssertFalse(player.playbackRequested)
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testManualSkipConsumesQueuedItemOnce() async throws {
+    try await withPlayer { player, songs, calls in
+      UserDefaults.musicPreferences.set(true, forKey: "preload.next")
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      player.seek(player.duration - 12)
+      await until(4) { player.debugQueued }
+      XCTAssertTrue(player.debugQueued)
+      player.move(1)
+      await until(4) { player.current == songs[1] && player.advancing }
+      XCTAssertEqual(player.debugQueueTransfers, 1)
+      XCTAssertEqual(player.current, songs[1])
+      XCTAssertTrue(player.advancing)
+      XCTAssertEqual(calls.ids, ["971", "972"])
+    }
+  }
+
+  func testShortStallWindowRequiresObservedContinuousStall() {
+    var watch = StreamDeck.ProgressWatch()
+    let start = ContinuousClock.now
+    for seconds in [0, 2, 4, 5, 15] {
+      let stalled = watch.stalled(at: 7, now: start + .seconds(seconds),
+                                  maximumGap: .seconds(4), threshold: .seconds(5))
+      XCTAssertEqual(stalled, seconds == 5)
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testRecentDeckBound() async throws {
+    try await withPlayer { player, songs, _ in
+      for song in songs.prefix(4) {
+        player.select(song, in: songs)
+        await until(4) { player.advancing }
+        XCTAssertTrue(player.advancing)
+      }
+      XCTAssertEqual(player.debugBufferedSongs, Array(songs[1...2]))
+      player.releasePlaybackCaches()
+      XCTAssertTrue(player.debugBufferedSongs.isEmpty)
+      XCTAssertTrue(player.advancing)
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testStaleScrubCannotSeekAnotherTrack() async throws {
+    try await withPlayer { player, songs, _ in
+      player.select(songs[0], in: songs)
+      let origin = player.current.id
+      player.move(1)
+      player.pauseIfPlaying()
+      player.seek(5, for: songs[1].id)
+      player.seek(22, for: origin)
+      XCTAssertEqual(player.current, songs[1])
+      XCTAssertEqual(player.position, 5, accuracy: 0.01)
+      XCTAssertFalse(player.playbackRequested)
+    }
+  }
+
+  func testInterruptedPreloadRestartsAfterResume() async throws {
+    try await withPlayer({ player, songs, calls in
+      let prefs = UserDefaults.musicPreferences
+      prefs.set(TransitionSettings.Mode.crossfade.rawValue, forKey: "transition.mode")
+      prefs.set(true, forKey: "preload.next")
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      player.seek(player.duration - 20)
+      await until(4) { calls.ids.contains("972") }
+      let next = try XCTUnwrap(player.debugNext)
+      XCTAssertTrue(next.preloadRequested)
+      player.interruption(began: true, shouldResume: false)
+      XCTAssertFalse(next.preloadRequested)
+      XCTAssertFalse(player.playbackRequested)
+      player.interruption(began: false, shouldResume: true)
+      await until(5) { next.isReady }
+      XCTAssertTrue(next.isReady)
+      XCTAssertTrue(next.isSilent)
+      XCTAssertTrue(player.advancing)
+      XCTAssertEqual(player.current, songs[0])
+    }, delay: .milliseconds(500))
+  }
+
+  func testLyricFocusChoosesLastCueAtBoundary() {
+    let timing = LyricTiming(times: [1, 2, 2, 5], count: 4, interval: 0, duration: 6)
+    XCTAssertEqual(timing.focus(at: 0), -1)
+    XCTAssertEqual(timing.focus(at: 1.99), 0)
+    XCTAssertEqual(timing.focus(at: 2), 2)
+    XCTAssertEqual(timing.focus(at: 5.999), 3)
+    XCTAssertEqual(timing.focus(at: 1.01), 0)
+  }
+}
+
+private final class AudioRangeStub: URLProtocol {
+  static var bytes = Data()
+  static var calls = 0
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func startLoading() {
+    Self.calls += 1
+    let range = request.value(forHTTPHeaderField: "Range")?.dropFirst(6).split(separator: "-").compactMap { Int($0) } ?? []
+    let data = Self.bytes
+    guard range.count == 2, range[1] < data.count else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+      return
+    }
+    let response = HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: nil,
+      headerFields: ["Content-Range": "bytes \(range[0])-\(range[1])/\(data.count)"])!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: data[range[0]...range[1]])
+    client?.urlProtocolDidFinishLoading(self)
+  }
+  override func stopLoading() {}
+}
+
+extension PlaybackResolverTests {
+  func testCacheLifecycle() async throws {
+    let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let cache = ListeningCache(root: root)
+    for owner in ["a", "b"] {
+      for key in ["1","2"] {
+        await cache.store(Data([1,2]), owner, .audio, key: key, version: 0)
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      await cache.store(Data([5]), owner, .lyrics, key: "1", version: 0)
+    }
+    _ = await cache.read("a", .audio, key: "1")
+    await cache.trim("a", limit: 2, oldest: false)
+    let kept = await cache.read("a", .audio, key: "1")
+    let removed = await cache.read("a", .audio, key: "2")
+    XCTAssertNotNil(kept)
+    XCTAssertNil(removed)
+    _ = await cache.clear("a", .audio)
+    await cache.store(Data([9]), "a", .audio, key: "stale", version: 0)
+    let cold = ListeningCache(root: root)
+    let a = await cold.bytes("a", .audio)
+    let b = await cold.bytes("b", .audio)
+    let lyrics = await cold.bytes("a", .lyrics)
+    XCTAssertEqual(a, 0)
+    XCTAssertEqual(b, 4)
+    XCTAssertEqual(lyrics, 1)
+    _ = await cold.read("b", .audio, key: "1")
+    await cold.trim("b", limit: 2, oldest: true)
+    let oldest = await cold.read("b", .audio, key: "1")
+    let newest = await cold.read("b", .audio, key: "2")
+    XCTAssertNil(oldest)
+    XCTAssertNotNil(newest)
+    await cold.store(Data([1]), "b", .audio, key: "2", version: 0)
+    let replaced = await cold.bytes("b", .audio)
+    XCTAssertEqual(replaced, 1)
+  }
+
+  func testCachePlayback() async throws {
+    let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [AudioRangeStub.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    for ext in ["m4a","flac"] {
+      let file = try fixture(ext)
+      defer { try? FileManager.default.removeItem(at: file) }
+      AudioRangeStub.bytes = try Data(contentsOf: file)
+      AudioRangeStub.calls = 0
+      var media = PlaybackResource(url: URL(string: "https://example.invalid/song.\(ext)")!, quality: .high,
+        expiresAt: nil, isPreview: false, format: ext, size: AudioRangeStub.bytes.count)
+      for _ in 0..<2 {
+        let loader = try XCTUnwrap(ListeningLoader(media, owner: "a", track: "5", session: session, cache: ListeningCache(root: root)))
+        let duration = try await loader.asset.load(.duration)
+        XCTAssertEqual(duration.seconds, 4, accuracy: 0.1)
+        let item = AVPlayerItem(asset: loader.asset)
+        let player = AVPlayer(playerItem: item)
+        player.isMuted = true
+        player.play()
+        await until(4) { player.currentTime().seconds > 0.1 }
+        XCTAssertTrue(player.currentTime().seconds > 0.1)
+        player.pause()
+        withExtendedLifetime(loader) {}
+        let remainder = max(0, AudioRangeStub.bytes.count - ListeningLoader.opening)
+        let blocks = 1 + (remainder + ListeningLoader.block - 1) / ListeningLoader.block
+        XCTAssertEqual(AudioRangeStub.calls, blocks, ext)
+      }
+      media = PlaybackResource(url: media.url, quality: .high, expiresAt: nil, isPreview: true, format: ext, size: media.size)
+      XCTAssertNil(ListeningLoader(media, owner: "a", track: "5"))
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testCacheSeekAndInvalidRange() async throws {
+    let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [AudioRangeStub.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let tail = ListeningLoader.opening + ListeningLoader.block
+    AudioRangeStub.bytes = Data(repeating: 9, count: tail) + Data([1,2,3])
+    AudioRangeStub.calls = 0
+    let cache = ListeningCache(root: root)
+    var media = PlaybackResource(url: URL(string: "https://example.invalid/test.mp3")!, quality: .high,
+      expiresAt: nil, isPreview: false, format: "mp3", size: AudioRangeStub.bytes.count)
+    let loader = try XCTUnwrap(ListeningLoader(media, owner: "a", track: "4", session: session, cache: cache))
+    for pos in [tail+1, 0, tail, tail-1] {
+      let start = ListeningLoader.start(for: pos)
+      let block = try await loader.block(at: start)
+      XCTAssertEqual(block[pos-start], AudioRangeStub.bytes[pos])
+    }
+    XCTAssertEqual(AudioRangeStub.calls, 3)
+    media.size = tail+2
+    let invalid = try XCTUnwrap(ListeningLoader(media, owner: "b", track: "4", session: session, cache: cache))
+    do { _ = try await invalid.block(at: tail); XCTFail("invalid total accepted") } catch {}
+    let bytes = await cache.bytes("b", .audio)
+    XCTAssertEqual(bytes, 0)
+  }
+}
+
+extension PlaybackResolverTests {
+  func testAutoMixGridAndVocalLimits() throws {
+    func profile(_ interval: Int) -> MixProfile {
+      MixProfile.analyze((0..<1200).map { $0 % interval == 10 ? 0.8 : 0.05 })
+    }
+    let a = profile(50), b = profile(51)
+    XCTAssertEqual(try XCTUnwrap(a.pulse).bpm, 120, accuracy: 0.1)
+    let plan = MixPlan.make(limit: 6, duration: 12.25, tail: a, head: b)
+    XCTAssertTrue(plan.matched)
+    XCTAssertEqual(plan.rate, 1.02, accuracy: 0.001)
+    let grid = (12.25 - plan.seconds + 0.1 / plan.rate - 0.1) / 0.5
+    XCTAssertEqual(grid, grid.rounded(), accuracy: 0.001)
+    XCTAssertLessThanOrEqual(plan.seconds * plan.rate, 6)
+    XCTAssertEqual(MixPlan.make(limit: 6, duration: 12, tail: a, head: profile(65)).seconds, 0)
+    let silent = MixProfile.analyze([Double](repeating: 0, count: 1200))
+    XCTAssertNil(silent.gain)
+    XCTAssertNil(silent.pulse)
+    XCTAssertEqual(MixPlan.make(limit: 6, duration: 12, tail: a, head: silent).seconds, 0)
+    let loud = MixProfile.analyze([Double](repeating: 0.5, count: 1200))
+    XCTAssertEqual(loud.gain, -9)
+    XCTAssertNil(loud.pulse)
+    var settings = TransitionSettings()
+    settings.mode = .autoMix
+    XCTAssertEqual(settings.overlap(outgoing: 180, incoming: 150, lastWordEnd: 176, firstWord: 2, preview: false), 2)
+    XCTAssertEqual(settings.overlap(outgoing: 180, incoming: 150, lastWordEnd: 179.8, firstWord: 2, preview: false), 0)
+    XCTAssertEqual(settings.overlap(outgoing: 180, incoming: 150, lastWordEnd: nil, firstWord: nil, preview: true), 0)
+  }
+
+  private func beatFile(_ period: Int) throws -> URL {
+    let url = try wav()
+    var data = try Data(contentsOf: url)
+    for i in 0..<(8000 * 40) {
+      let amplitude = i % period < 240 ? 24500.0 : 1200.0
+      let value = UInt16(bitPattern: Int16(amplitude * sin(Double(i) * .pi / 10)))
+      data[44 + i*2] = UInt8(truncatingIfNeeded: value)
+      data[45 + i*2] = UInt8(value >> 8)
+    }
+    try data.write(to: url)
+    return url
+  }
+
+  func testAutoMixDeckHandoff() async throws {
+    let a = try beatFile(4000), b = try beatFile(4080)
+    defer { for url in [a,b] { try? FileManager.default.removeItem(at: url) } }
+    try await withPlayer { player, _, _ in
+      let prefs = UserDefaults.musicPreferences
+      let seconds = prefs.object(forKey: "transition.seconds")
+      defer { prefs.set(seconds, forKey: "transition.seconds") }
+      prefs.set(TransitionSettings.Mode.autoMix.rawValue, forKey: "transition.mode")
+      prefs.set(3.0, forKey: "transition.seconds")
+      prefs.set(true, forKey: "preload.next")
+      let songs = OnlineCatalog.shared.songs(for: [track("auto-a"), track("auto-b")])
+      Player.debugResolver = { id in
+        PlaybackResource(url: id.rawID == "auto-a" ? a : b, quality: .high, expiresAt: nil, isPreview: false)
+      }
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing && player.duration > 39 }
+      player.seek(34)
+      await until(7) { player.crossfading }
+      let incoming = try XCTUnwrap(player.debugIncoming)
+      XCTAssertEqual(player.mixLabel, "AutoMix · 节拍同步")
+      await until(2) { incoming.currentTime > 0.35 }
+      XCTAssertEqual(incoming.debugRate, 1.02, accuracy: 0.001)
+      await until(5) { player.current == songs[1] && player.advancing }
+      XCTAssertEqual(player.current, songs[1])
+      XCTAssertGreaterThan(player.position, 1.5)
+      XCTAssertEqual(incoming.debugRate, 1, accuracy: 0.001)
+      XCTAssertNil(player.mixLabel)
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testAutoMixUsesCacheOnly() async throws {
+    let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let file = try fixture("m4a")
+    defer {
+      try? FileManager.default.removeItem(at: root)
+      try? FileManager.default.removeItem(at: file)
+    }
+    AudioRangeStub.bytes = try Data(contentsOf: file)
+    AudioRangeStub.calls = 0
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [AudioRangeStub.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let cache = ListeningCache(root: root)
+    let media = PlaybackResource(url: URL(string: "https://example.invalid/beat.m4a")!, quality: .high,
+      expiresAt: nil, isPreview: false, format: "m4a", size: AudioRangeStub.bytes.count)
+    let probe = try XCTUnwrap(ListeningLoader(media, owner: "a", track: "5", session: session, cache: cache, cacheOnly: true))
+    do { _ = try await probe.block(at: 0); XCTFail("cache miss fetched audio") } catch {}
+    XCTAssertEqual(AudioRangeStub.calls, 0)
+    let reader = try XCTUnwrap(ListeningLoader(media, owner: "a", track: "5", session: session, cache: cache))
+    _ = try await reader.block(at: 0)
+    let profile = try await MixProfile.read(probe.asset, start: 0, length: 4)
+    XCTAssertNotNil(profile?.gain)
+    XCTAssertEqual(AudioRangeStub.calls, 1)
+    withExtendedLifetime(probe) {}
+  }
+}
+
+extension PlaybackResolverTests {
+  func testTailAppendKeepsBufferedSuccessorUntilNextActuallyChanges() async throws {
+    try await withPlayer { player, songs, calls in
+      UserDefaults.musicPreferences.set(true, forKey: "preload.next")
+      player.select(songs[0], in: Array(songs.prefix(2)))
+      await until(5) { player.advancing }
+      player.seek(player.duration - 12)
+      await until(4) { player.debugQueued }
+      XCTAssertTrue(player.debugQueued)
+      player.enqueue([songs[2]])
+      XCTAssertTrue(player.debugQueued)
+      player.playNext(songs[3])
+      XCTAssertFalse(player.debugQueued)
+      await until(4) { player.debugQueued }
+      player.move(1)
+      XCTAssertEqual(player.current, songs[3])
+      XCTAssertEqual(player.debugQueueTransfers, 1)
+      XCTAssertEqual(calls.ids, ["971", "972", "974"])
+    }
+  }
+
+  func testCrossfadeIntoAlbumPreservesNextSegue() async throws {
+    try await withPlayer { player, songs, _ in
+      let prefs = UserDefaults.musicPreferences
+      let keys = ["transition.seconds", "transition.album", "transition.adaptive"]
+      let saved = keys.map { prefs.object(forKey: $0) }
+      defer { for (key, value) in zip(keys, saved) { prefs.set(value, forKey: key) } }
+      prefs.set(TransitionSettings.Mode.crossfade.rawValue, forKey: "transition.mode")
+      prefs.set(true, forKey: "preload.next")
+      prefs.set(true, forKey: "transition.album")
+      prefs.set(false, forKey: "transition.adaptive")
+      prefs.set(3.0, forKey: "transition.seconds")
+      let album = OnlineCatalog.shared.songs(for: (1...2).map { i in
+        var t = track("segue-\(i)", artwork: URL(fileURLWithPath: "/fixture-cover"))
+        t.albumID = 9810
+        t.trackNumber = i
+        return t
+      })
+      player.select(songs[0], in: [songs[0]] + album)
+      await until(5) { player.advancing }
+      player.seek(player.duration - 4)
+      await until(5) { player.crossfading }
+      XCTAssertTrue(player.crossfading)
+      await until(6) { player.current == album[0] && player.advancing }
+      XCTAssertEqual(player.current, album[0])
+      player.seek(player.duration - 7)
+      await until(4) { player.debugQueued }
+      XCTAssertTrue(player.debugQueued)
+      player.seek(player.duration - 1.5)
+      await until(5) { player.current == album[1] && player.advancing }
+      XCTAssertEqual(player.current, album[1])
+      XCTAssertEqual(player.debugQueueTransfers, 1)
+    }
+  }
+
+  func testReconnectWhilePausedDiscardsOnlyFailedNextSong() async throws {
+    try await withPlayer { player, songs, calls in
+      UserDefaults.musicPreferences.set(true, forKey: "preload.next")
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      player.seek(player.duration - 12)
+      await until(4) { player.debugQueued }
+      let next = try XCTUnwrap(player.debugNext)
+      player.pauseIfPlaying()
+      next.debugFail(.network)
+      player.pathRestored()
+      XCTAssertNil(player.debugNext)
+      XCTAssertFalse(player.playbackRequested)
+      player.requestPlay()
+      await until(4) { player.debugQueued && player.advancing }
+      XCTAssertTrue(player.debugQueued)
+      XCTAssertFalse(player.debugNext === next)
+      XCTAssertEqual(calls.ids.filter { $0 == "971" }.count, 1)
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testShortTrackUsesQueueInsteadOfOpeningAnUnusableFade() async throws {
+    try await withPlayer { player, songs, _ in
+      let prefs = UserDefaults.musicPreferences
+      let seconds = prefs.object(forKey: "transition.seconds")
+      defer { prefs.set(seconds, forKey: "transition.seconds") }
+      prefs.set(TransitionSettings.Mode.crossfade.rawValue, forKey: "transition.mode")
+      prefs.set(6.0, forKey: "transition.seconds")
+      prefs.set(true, forKey: "preload.next")
+      let short = MusicStudio.MusicTrack(id: track("short-intro").id, title: "Intro", artist: "a",
+                                         album: nil, artwork: nil, durationMS: 9000, isrc: nil)
+      let intro = try XCTUnwrap(OnlineCatalog.shared.song(for: short))
+      player.select(songs[0], in: [songs[0], intro])
+      await until(5) { player.advancing }
+      player.seek(player.duration - 8)
+      await until(4) { player.debugQueued }
+      XCTAssertTrue(player.debugQueued)
+      XCTAssertFalse(player.debugNext?.preloadRequested ?? true)
+      player.seek(player.duration - 1.5)
+      await until(5) { player.current == intro && player.advancing }
+      XCTAssertEqual(player.debugQueueTransfers, 1)
+      XCTAssertEqual(player.current, intro)
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testQualityHandoff() async throws {
+    try await withPlayer { player, songs, calls in
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      player.switchQuality(to: "exhigh")
+      XCTAssertNil(player.pendingLevel)
+      XCTAssertEqual(calls.ids, ["971"])
+      let file = try wav()
+      defer { try? FileManager.default.removeItem(at: file) }
+      Player.debugResolver = { _ in
+        try await Task.sleep(for: .milliseconds(500))
+        return PlaybackResource(url: file, quality: .standard, expiresAt: nil, isPreview: false, level: "standard")
+      }
+      player.switchQuality(to: "standard")
+      XCTAssertEqual(player.pendingLevel, "standard")
+      XCTAssertTrue(player.advancing)
+      player.pauseIfPlaying()
+      player.seek(9)
+      await until(5) { player.pendingLevel == nil }
+      XCTAssertEqual(player.streamMedia?.level, "standard")
+      XCTAssertEqual(player.position, 9, accuracy: 0.1)
+      XCTAssertFalse(player.playing)
+      player.requestPlay()
+      await until(4) { player.advancing && player.position > 9.1 }
+      XCTAssertTrue(player.advancing)
+      XCTAssertGreaterThan(player.position, 9)
+    }
+  }
+
+  func testQualityFailure() async throws {
+    try await withPlayer { player, songs, _ in
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      let before = player.playbackTime
+      Player.debugResolver = { _ in throw CloudError.noAudio }
+      player.switchQuality(to: "standard")
+      await until(4) { player.pendingLevel == nil }
+      XCTAssertEqual(player.streamMedia?.level, "exhigh")
+      XCTAssertNil(player.manualLevel)
+      XCTAssertTrue(player.advancing)
+      XCTAssertGreaterThan(player.playbackTime, before)
+    }
+  }
+
+  func testQualityCancelled() async throws {
+    try await withPlayer { player, songs, _ in
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      player.switchQuality(to: "standard")
+      player.move(1)
+      XCTAssertNil(player.pendingLevel)
+      await until(5) { player.advancing }
+      XCTAssertEqual(player.current, songs[1])
+      XCTAssertNil(player.manualLevel)
+      XCTAssertEqual(player.streamMedia?.level, "exhigh")
+    }
+  }
+
+  func testOutputCorrection() async throws {
+    try await withPlayer { player, songs, _ in
+      let prefs = UserDefaults.musicPreferences
+      let keys = [LyricSettings.bluetoothKey, LyricSettings.airPlayKey]
+      let saved = keys.map { prefs.object(forKey: $0) }
+      defer { for (key, value) in zip(keys, saved) { prefs.set(value, forKey: key) } }
+      prefs.set(-0.25, forKey: LyricSettings.bluetoothKey)
+      prefs.set(-1.5, forKey: LyricSettings.airPlayKey)
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      let base = prefs.double(forKey: LyricSettings.offsetKey) + player.songOffset
+      for (port, correction) in [(AVAudioSession.Port.bluetoothA2DP, -0.25), (.airPlay, -1.5), (.builtInSpeaker, 0)] {
+        player.outputState = { (AudioSample.Output(port), false) }
+        player.routeChanged(.newDeviceAvailable)
+        XCTAssertEqual(player.lyricOffset, base + correction, accuracy: 0.001)
+        XCTAssertTrue(player.playing)
+      }
+      player.routeChanged(.oldDeviceUnavailable)
+      player.outputState = { (.airplay, false) }
+      player.foregrounded()
+      XCTAssertEqual(player.audioOutput, .airplay)
+      XCTAssertFalse(player.playing)
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testQualitySwitchKeepsPlayingAtLatestClock() async throws {
+    try await withPlayer { player, songs, _ in
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      let file = try wav()
+      defer { try? FileManager.default.removeItem(at: file) }
+      Player.debugResolver = { _ in
+        try await Task.sleep(for: .milliseconds(700))
+        return PlaybackResource(url: file, quality: .standard, expiresAt: nil, isPreview: false, level: "standard")
+      }
+      player.switchQuality(to: "standard")
+      player.seek(6)
+      await until(6) { player.pendingLevel == nil && player.advancing }
+      XCTAssertEqual(player.streamMedia?.level, "standard")
+      XCTAssertTrue(player.advancing)
+      XCTAssertGreaterThan(player.position, 6.2)
+      XCTAssertEqual(player.current, songs[0])
+    }
+  }
+
+  func testQualityPreviewDoesNotReplaceFullSong() async throws {
+    try await withPlayer { player, songs, _ in
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      let file = try wav()
+      defer { try? FileManager.default.removeItem(at: file) }
+      Player.debugResolver = { _ in
+        PlaybackResource(url: file, quality: .standard, expiresAt: nil, isPreview: true, level: "standard")
+      }
+      player.switchQuality(to: "standard")
+      await until(5) { player.pendingLevel == nil }
+      XCTAssertEqual(player.streamMedia?.isPreview, false)
+      XCTAssertEqual(player.streamMedia?.level, "exhigh")
+      XCTAssertTrue(player.advancing)
+    }
+  }
+
+  func testNormalizationRamp() {
+    var factor: Float = 1
+    for target: Float in [0.25, 1, 0.507] {
+      for _ in 0..<26 {
+        let step = TransitionSettings.ramp(from: factor, to: target)
+        XCTAssertLessThanOrEqual(abs(20 * log10(step / factor)), 0.501)
+        XCTAssertTrue((min(factor, target)...max(factor, target)).contains(step))
+        factor = step
+      }
+      XCTAssertEqual(factor, target)
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testRemoteClock() async throws {
+    try await withPlayer { player, songs, _ in
+      let center = MPNowPlayingInfoCenter.default()
+      let controls = MPRemoteCommandCenter.shared()
+      let remote = player.remote
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1)
+      XCTAssertEqual(remote.perform(.pause, for: songs[0].id), .success)
+      XCTAssertEqual(remote.perform(.seek(8), for: songs[0].id), .success)
+      XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0)
+      XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double, 8)
+      XCTAssertEqual(remote.perform(.previous, for: songs[0].id), .success)
+      XCTAssertEqual(player.position, 0)
+      XCTAssertEqual(remote.perform(.next, for: songs[0].id), .success)
+      XCTAssertFalse(player.playbackRequested)
+      XCTAssertEqual(player.current, songs[1])
+      XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, songs[1].title)
+      XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackQueueIndex] as? Int, 1)
+      XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackQueueCount] as? Int, songs.count)
+      XCTAssertEqual(remote.perform(.seek(5), for: songs[0].id), .commandFailed)
+      XCTAssertEqual(remote.perform(.seek(.nan), for: songs[1].id), .commandFailed)
+      XCTAssertEqual(player.position, 0)
+      XCTAssertEqual(remote.perform(.play, for: songs[1].id), .success)
+      await until(5) { player.advancing }
+      XCTAssertTrue(player.advancing)
+      player.clearQueue()
+      XCTAssertNil(center.nowPlayingInfo)
+      XCTAssertFalse(controls.playCommand.isEnabled || controls.nextTrackCommand.isEnabled || controls.likeCommand.isEnabled)
+      XCTAssertEqual(remote.perform(.toggle, for: songs[1].id), .noActionableNowPlayingItem)
+    }
+  }
+
+  func testRemoteFeedback() async throws {
+    try await withPlayer { player, songs, _ in
+      player.select(songs[0], in: songs)
+      let id = songs[0].id
+      let original = player.favorites
+      defer { player.favorites = original }
+      let controls = MPRemoteCommandCenter.shared()
+      for desired in [true, true, false, false] {
+        XCTAssertEqual(player.remote.perform(.like(desired), for: id), .success)
+        XCTAssertEqual(player.favorite, desired)
+        XCTAssertEqual(controls.likeCommand.isActive, desired)
+      }
+      XCTAssertEqual(player.remote.perform(.like(true), for: songs[1].id), .commandFailed)
+      XCTAssertFalse(player.favorite)
+      _ = player.remote.perform(.repeatMode(.one), for: id)
+      _ = player.remote.perform(.shuffle(false), for: id)
+      XCTAssertEqual(player.mode, .repeatOne)
+      XCTAssertEqual(controls.changeRepeatModeCommand.currentRepeatType, .one)
+      _ = player.remote.perform(.shuffle(true), for: id)
+      _ = player.remote.perform(.repeatMode(.off), for: id)
+      XCTAssertEqual(player.mode, .shuffle)
+      XCTAssertEqual(controls.changeShuffleModeCommand.currentShuffleType, .items)
+    }
+  }
+
+  func testRemoteCover() async throws {
+    try await withPlayer { player, songs, _ in
+      let center = MPNowPlayingInfoCenter.default()
+      var release = false
+      player.remote.imageLoader = { _ in
+        while !release && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(20)) }
+        return UIImage(systemName: "music.note")
+      }
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      player.remote.refresh(player)
+      let before = player.playbackTime
+      await until(3) { player.playbackTime > before + 0.8 }
+      release = true
+      await until(2) { center.nowPlayingInfo?[MPMediaItemPropertyArtwork] != nil }
+      XCTAssertNotNil(center.nowPlayingInfo?[MPMediaItemPropertyArtwork])
+      let elapsed = try XCTUnwrap(center.nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double)
+      XCTAssertGreaterThan(elapsed, before + 0.6)
+      XCTAssertEqual(elapsed, player.playbackTime, accuracy: 0.35)
+      player.remote.imageLoader = { _ in nil }
+      player.move(1)
+      XCTAssertNil(center.nowPlayingInfo?[MPMediaItemPropertyArtwork])
+      XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, songs[1].title)
+    }
+  }
+
+  func testRemoteRoaming() async throws {
+    try await withPlayer { player, songs, _ in
+      let controls = MPRemoteCommandCenter.shared()
+      player.startRoaming(songs[0], in: [songs[0]], autoplay: false) {
+        try? await Task.sleep(for: .milliseconds(200))
+        return [songs[1]]
+      }
+      XCTAssertTrue(controls.nextTrackCommand.isEnabled)
+      XCTAssertFalse(controls.changeShuffleModeCommand.isEnabled)
+      XCTAssertEqual(player.remote.perform(.shuffle(true), for: songs[0].id), .commandFailed)
+      XCTAssertEqual(player.remote.perform(.next, for: songs[0].id), .success)
+      await until(3) { player.current == songs[1] }
+      XCTAssertEqual(player.current, songs[1])
+      XCTAssertFalse(player.playbackRequested)
+      player.restoreQueue()
+    }
+  }
+
+  func testRemoteInterrupted() async throws {
+    try await withPlayer { player, songs, _ in
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      player.interruption(began: true, shouldResume: false)
+      XCTAssertEqual(player.remote.perform(.pause, for: songs[0].id), .success)
+      player.interruption(began: false, shouldResume: true)
+      XCTAssertFalse(player.playbackRequested)
+      player.activateSession = { throw NSError(domain: "test", code: 1) }
+      XCTAssertEqual(player.remote.perform(.play, for: songs[0].id), .commandFailed)
+      XCTAssertFalse(player.playbackRequested)
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testRemoteScan() async throws {
+    try await withPlayer { player, songs, _ in
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      player.pauseIfPlaying()
+      let id = player.current.id
+      player.seek(10)
+      let remote = player.remote
+      XCTAssertEqual(remote.perform(.scan(forward: true, began: true), for: id), .success)
+      await until(2) { player.position >= 20 }
+      _ = remote.perform(.scan(forward: true, began: false), for: id)
+      let at = player.position
+      XCTAssertGreaterThanOrEqual(at, 20)
+      try await Task.sleep(for: .milliseconds(650))
+      XCTAssertEqual(player.position, at)
+      XCTAssertFalse(player.playing)
+      _ = remote.perform(.scan(forward: false, began: true), for: id)
+      await until(1) { player.position < at }
+      player.routeChanged(.oldDeviceUnavailable)
+      let stopped = player.position
+      XCTAssertLessThan(stopped, at)
+      try await Task.sleep(for: .milliseconds(650))
+      XCTAssertEqual(player.position, stopped)
+      _ = remote.perform(.scan(forward: true, began: true), for: id)
+      _ = remote.perform(.next, for: id)
+      try await Task.sleep(for: .milliseconds(650))
+      XCTAssertEqual(player.current, songs[1])
+      XCTAssertFalse(player.playing)
+      XCTAssertEqual(player.position, 0)
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testRemoteOwnerReload() async throws {
+    try await withPlayer { player, songs, _ in
+      let center = MPNowPlayingInfoCenter.default()
+      var started = false
+      var release = false
+      player.remote.imageLoader = { _ in
+        started = true
+        while !release { try? await Task.sleep(for: .milliseconds(25)); if Task.isCancelled { break } }
+        return UIImage(systemName: "music.note")
+      }
+      player.select(songs[0], in: songs)
+      await until(4) { started && player.advancing }
+      XCTAssertTrue(started)
+      player.seek(5)
+      player.remote.imageLoader = { _ in nil }
+      player.accountChanged()
+      release = true
+      try await Task.sleep(for: .milliseconds(180))
+      XCTAssertFalse(player.playing)
+      XCTAssertEqual(player.current, songs[0])
+      XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0)
+      XCTAssertNil(center.nowPlayingInfo?[MPMediaItemPropertyArtwork])
+      XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double, 5)
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testInterruptionWhileWaitingForNetwork() async throws {
+    try await withPlayer { player, songs, calls in
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      player.seek(9)
+      await until(3) { player.position > 9 }
+      player.debugFail(incoming: false, kind: .network)
+      await until(2) { player.waitingForNetwork }
+      XCTAssertTrue(player.waitingForNetwork)
+      let stoppedAt = player.position
+      player.interruption(began: true, shouldResume: false)
+      player.pathRestored()
+      player.foregrounded()
+      XCTAssertFalse(player.playing)
+      XCTAssertEqual(calls.ids, ["971"])
+      player.interruption(began: false, shouldResume: true)
+      await until(4) { player.advancing && player.position > stoppedAt }
+      XCTAssertTrue(player.advancing)
+      XCTAssertGreaterThan(player.position, stoppedAt)
+      XCTAssertEqual(calls.ids, ["971", "971"])
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testInterruptionRecoveryHonorsPauseAndSystemDenial() async throws {
+    for manualPause in [true, false] {
+      try await withPlayer { player, songs, calls in
+        player.select(songs[0], in: songs)
+        await until(5) { player.advancing }
+        player.debugFail(incoming: false, kind: .network)
+        await until(2) { player.waitingForNetwork }
+        XCTAssertTrue(player.waitingForNetwork)
+        player.interruption(began: true, shouldResume: false)
+        if manualPause { player.pauseIfPlaying() }
+        player.interruption(began: false, shouldResume: manualPause)
+        player.pathRestored()
+        XCTAssertFalse(player.playbackRequested)
+        XCTAssertEqual(calls.ids, ["971"])
+      }
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testRecoveryCancelsPendingQualityAndIgnoresNewSwitchUntilRestored() async throws {
+    try await withPlayer({ player, songs, calls in
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      XCTAssertTrue(player.advancing)
+      player.switchQuality(to: "standard")
+      XCTAssertEqual(player.pendingLevel, "standard")
+      player.debugFail(incoming: false, kind: .network)
+      await until(2) { player.waitingForNetwork }
+      XCTAssertTrue(player.waitingForNetwork)
+      XCTAssertNil(player.pendingLevel)
+      let count = calls.ids.count
+      player.switchQuality(to: "lossless")
+      XCTAssertNil(player.pendingLevel)
+      XCTAssertTrue(player.playbackRequested)
+      player.toggle()
+      player.pathRestored()
+      XCTAssertFalse(player.playbackRequested)
+      XCTAssertEqual(calls.ids.count, count)
+    }, delay: .milliseconds(800))
+  }
+}
+
+extension PlaybackResolverTests {
+  func testSilentPreloadFallsBackOnceWhenCacheItemFails() async throws {
+    let media = PlaybackResource(url: URL(string: "https://example.invalid/audio.mp3")!,
+      quality: .high, expiresAt: nil, isPreview: false, format: "mp3", size: 4096)
+    let deck = StreamDeck(track: track("fixture-preload")) { _ in media }
+    defer { deck.stop() }
+    deck.preload()
+    await until(3) { deck.resource != nil }
+    XCTAssertNotNil(deck.resource)
+    XCTAssertTrue(deck.debugCacheItemFailure())
+    XCTAssertTrue(deck.isSilent)
+    XCTAssertNil(deck.failure)
+    XCTAssertFalse(deck.debugCacheItemFailure())
+  }
+
+  func testRapidSeekDuringQualityChangeKeepsLastPausedTarget() async throws {
+    try await withPlayer { player, songs, _ in
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      let file = try wav()
+      defer { try? FileManager.default.removeItem(at: file) }
+      Player.debugResolver = { _ in
+        try await Task.sleep(for: .milliseconds(200))
+        return PlaybackResource(url: file, quality: .standard, expiresAt: nil, isPreview: false, level: "standard")
+      }
+      player.switchQuality(to: "standard")
+      player.seek(12)
+      player.pauseIfPlaying()
+      player.seek(4)
+      player.seek(18.25)
+      await until(5) { player.pendingLevel == nil }
+      XCTAssertFalse(player.playing)
+      XCTAssertEqual(player.streamMedia?.level, "standard")
+      XCTAssertEqual(player.playbackTime, 18.25, accuracy: 0.05)
+      player.requestPlay()
+      await until(3) { player.advancing }
+      XCTAssertTrue(player.advancing)
+      XCTAssertGreaterThanOrEqual(player.playbackTime, 18.2)
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testRejectedSongNeverEntersHistory() async throws {
+    try await withPlayer({ player, songs, _ in
+      player.activity.use(account: UUID().uuidString)
+      player.select(songs[0], in: songs)
+      await until(5) { !player.playing && player.notice != nil }
+      XCTAssertTrue(player.notice?.contains("-460") == true)
+      XCTAssertTrue(player.activity.recentIDs.isEmpty)
+      XCTAssertTrue(player.activity.stats.topSongs(1).isEmpty)
+    }, delay: .milliseconds(20), fail: { _ in LoginIssue.server(-460) })
+  }
+
+  func testHistoryStartsOnAdvancementAndUsesStableQueueIdentity() async throws {
+    try await withPlayer { player, songs, _ in
+      player.activity.use(account: UUID().uuidString)
+      player.select(songs[0], in: songs)
+      XCTAssertTrue(player.activity.recentIDs.isEmpty)
+      await until(5) { player.advancing }
+      XCTAssertEqual(player.activity.recentIDs, [songs[0].id])
+      player.pauseIfPlaying()
+      let alias = Song(id: songs[0].id, title: "另一种标题", artist: songs[0].artist, platform: songs[0].platform)
+      player.playNext([alias, songs[2]])
+      XCTAssertEqual(player.queue.map(\.id), [songs[0].id, songs[2].id, songs[1].id, songs[3].id])
+      player.activity.clearPlays()
+      player.requestPlay()
+      await until(5) { player.advancing }
+      XCTAssertTrue(player.activity.recentIDs.isEmpty)
+    }
+  }
+
+  func testNetworkPolicyDiscardsSilentQueueWithoutStoppingCurrentSong() async throws {
+    try await withPlayer { player, songs, _ in
+      let prefs = UserDefaults.musicPreferences
+      prefs.set(true, forKey: "preload.next")
+      player.networkPolicyChanged(.make(prefs: prefs, cellular: false, constrained: false))
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      player.seek(24)
+      await until(5) { player.debugQueued }
+      XCTAssertTrue(player.debugQueued)
+      let suite = UUID().uuidString
+      let isolated = try XCTUnwrap(UserDefaults(suiteName: suite))
+      defer { isolated.removePersistentDomain(forName: suite) }
+      isolated.set(true, forKey: "quality.wifiOnlyHigh")
+      let cell = QualityPolicy.make(prefs: isolated, cellular: true, constrained: false)
+      XCTAssertEqual(cell.levels(manual: "hires").first, "exhigh")
+      XCTAssertEqual(cell.levels(manual: "standard").first, "standard")
+      player.networkPolicyChanged(cell)
+      XCTAssertFalse(player.debugQueued)
+      XCTAssertNil(player.debugNext)
+      XCTAssertTrue(player.playing)
+      XCTAssertEqual(player.current, songs[0])
+      XCTAssertGreaterThanOrEqual(player.playbackTime, 24)
+      let low = QualityPolicy.make(prefs: isolated, cellular: true, constrained: true)
+      XCTAssertEqual(low.levels(manual: "lossless"), ["standard"])
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testPausedSeekMissCorrectsDisplayedPosition() async throws {
+    try await withPlayer { player, songs, _ in
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      player.pauseIfPlaying()
+      player.seek(15)
+      player.debugSeekMiss(at: 7.25)
+      XCTAssertEqual(player.playbackTime, 7.25, accuracy: 0.01)
+      XCTAssertFalse(player.playbackRequested)
+      XCTAssertTrue(player.notice?.contains("实际进度") == true)
+    }
   }
 }

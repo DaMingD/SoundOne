@@ -135,7 +135,7 @@ struct CloudArtistView: View {
         Label("加载失败", systemImage: "wifi.exclamationmark")
       } description: { Text(failure) } actions: { Button("重试") { attempt += 1 } }
     } else {
-      ProgressView().frame(maxWidth: .infinity, minHeight: 200)
+      CatalogLoading(title: "正在读取艺人信息").frame(minHeight: 200)
     }
   }
 }
@@ -191,15 +191,20 @@ private struct ArtistAllSongs: View {
         Text("最热").tag(false)
         Text("最新").tag(true)
       }.pickerStyle(.segmented)
-      PlayAllBar(songs: songs)
-      SongList(songs: songs)
+      if !songs.isEmpty {
+        PlayAllBar(songs: songs)
+        SongList(songs: songs)
+      } else if !more {
+        ContentUnavailableView("暂无歌曲", systemImage: "music.note")
+      }
       if let failure { Text(failure).font(.footnote).foregroundStyle(.secondary) }
       if more {
-        Button(loading ? "正在加载…" : "加载更多") { Task { await page() } }.disabled(loading)
-          .frame(maxWidth: .infinity).onAppear { if pager.items.isEmpty { Task { await page() } } }
+        Button(loading ? "正在加载…" : failure == nil ? "加载更多" : "重试") { Task { await page() } }.disabled(loading)
+          .frame(maxWidth: .infinity).task { if pager.items.isEmpty { await page() } }
       }
     }.onChange(of: newest) {
       generation += 1
+      failure = nil
       pager = Pager()
       loading = false
       Task { await page() }
@@ -231,7 +236,7 @@ private struct ArtistAlbums: View {
   @State private var pager = Pager<CloudAlbum>()
   @State private var fallback: [CloudAlbum] = []
   private var albums: [CloudAlbum] { fallback.isEmpty ? pager.items : fallback }
-  private var more: Bool { fallback.isEmpty && pager.more }
+  private var more: Bool { pager.more }
   @State private var loading = false
   /// The list came from songs already on the page, not from NetEase's album list.
   @State private var partial: String?
@@ -252,8 +257,9 @@ private struct ArtistAlbums: View {
         }
       }
       if more {
-        Button(loading ? "正在加载…" : "加载更多") { Task { await page() } }.disabled(loading)
-          .onAppear { if albums.isEmpty { Task { await page() } } }
+        Button(loading ? "正在加载…" : partial == nil ? "加载更多" : "重试") {
+          Task { await page() }
+        }.disabled(loading).task { if albums.isEmpty && partial == nil { await page() } }
       } else if albums.isEmpty {
         ContentUnavailableView("暂无专辑", systemImage: "square.stack")
       }
@@ -265,12 +271,15 @@ private struct ArtistAlbums: View {
     defer { loading = false }
     do {
       let next = try await player.cloud.service.artistAlbums(artistID, offset: pager.cursor)
+      try Task.checkCancellation()
       pager.absorb(next.albums, serverHasMore: next.more)
+      partial = nil
+      fallback = []
     } catch {
-      pager.stop()
-      guard pager.items.isEmpty else { return }
-      fallback = CloudService.albums(from: known)
-      partial = "网易云暂未返回完整专辑列表（\(StreamDeck.describe(error))），以下仅为热门歌曲中出现的专辑，并非全部。"
+      guard !Task.isCancelled else { return }
+      if pager.items.isEmpty { fallback = CloudService.albums(from: known) }
+      let context = !pager.items.isEmpty ? "后续专辑未加载" : fallback.isEmpty ? "专辑加载失败" : "暂时只显示热门歌曲所属专辑"
+      partial = context + " · " + StreamDeck.describe(error)
     }
   }
 }
@@ -279,14 +288,10 @@ private struct ArtistMVs: View {
   let artistID: Int64
   @Environment(Player.self) private var player
   var body: some View {
-    CloudLoader(load: { try await player.cloud.service.artistMVs(artistID) }) { mvs in
-      if mvs.isEmpty {
-        ContentUnavailableView("暂无 MV", systemImage: "play.rectangle")
-      } else {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), alignment: .top)], spacing: 16) {
-          ForEach(mvs) { MVTile(mv: $0) }
-        }
-      }
+    LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), alignment: .top)], spacing: 16) {
+      PagedCatalog(initial: [], fetch: { offset in
+        try await player.cloud.service.artistMVs(artistID, offset: offset)
+      }) { mv in MVTile(mv: mv) }
     }.frame(minHeight: 200)
   }
 }

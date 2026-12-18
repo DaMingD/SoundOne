@@ -52,10 +52,10 @@ struct MainView: View {
       Tab("主页", systemImage: "house.fill", value: 0) { NavigationStack { Home { channel = 3; tab = 2 } } }
       Tab("新发现", systemImage: "safari.fill", value: 1) { NavigationStack { Browse() } }
       Tab("漫游", systemImage: "dot.radiowaves.left.and.right", value: 2) {
-        RoamView(channel: $channel)
+        RoamView(channel: $channel).toolbarColorScheme(.dark, for: .tabBar)
       }
       Tab("资料库", systemImage: "music.note.square.stack.fill", value: 3) {
-        NavigationStack { Library() }
+        NavigationStack { Library() }.id(DownloadCenter.shared.owner)
       }
       Tab(value: 4, role: .search) {
         NavigationStack { MusicSearch() }
@@ -64,7 +64,7 @@ struct MainView: View {
           #endif
       }
     }
-    .preferredColorScheme(tab == 2 ? .dark : theme == 0 ? nil : theme == 1 ? .light : .dark)
+    .preferredColorScheme(theme == 0 ? nil : theme == 1 ? .light : .dark)
     .tabBarMinimizeBehavior(.onScrollDown)
     .miniPlayer(visible: tab != 2 && player.current.isOnline) {
         HStack {
@@ -73,7 +73,7 @@ struct MainView: View {
             full = true
           } label: {
             HStack {
-              Artwork(id: player.current.id, radius: 7).frame(width: 36, height: 36)
+              Artwork(id: player.current.id, radius: 7, thumbnail: true).frame(width: 36, height: 36)
                 .onGeometryChange(for: CGRect.self) {
                   $0.frame(in: .global)
                 } action: { rect in
@@ -105,7 +105,7 @@ struct MainView: View {
       }
     }
     .fullScreenCover(isPresented: $full) {
-      if reduce {
+      if reduce || miniFrame.isEmpty {
         NowPlaying()
       } else {
         NowPlaying().navigationTransition(.zoom(sourceID: "playing", in: playerZoom))
@@ -127,6 +127,10 @@ struct MainView: View {
       {
         player.routeChanged(reason)
       }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+      OnlineCatalog.releaseCoverMemory()
+      player.releasePlaybackCaches()
     }
     .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereLostNotification)) { _ in
       player.mediaServicesLost()
@@ -151,12 +155,8 @@ struct MainView: View {
       }
     }
     .overlay(alignment: .top) {
-      if let notice = player.notice {
-        Text(notice).font(.subheadline.weight(.medium)).padding(.horizontal, 16).padding(.vertical, 10)
-          .glassEffect().padding(.top, 8).transition(.move(edge: .top).combined(with: .opacity))
-          .accessibilityIdentifier("playerNotice")
-      }
-    }.animation(reduce ? nil : .smooth(duration: 0.3), value: player.notice)
+      if !full { PlaybackNotice() }
+    }
     .alert(
       "播放", isPresented: Binding(get: { player.problem != nil }, set: { _ in player.problem = nil })
     ) {
@@ -185,5 +185,32 @@ private struct MiniProgress: View {
     ProgressView(value: min(player.position, player.duration), total: max(0.001, player.duration)).tint(.secondary).scaleEffect(
       x: 1, y: 0.5
     ).padding(.horizontal, 25).offset(y: 8)
+  }
+}
+
+struct PlaybackNotice: View {
+  @Environment(Player.self) private var player
+  @Environment(\.accessibilityReduceMotion) private var reduce
+  @Environment(\.accessibilityReduceTransparency) private var opaque
+
+  var body: some View {
+    ZStack {
+      if let notice = player.notice {
+        Text(notice).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+          .fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
+          .padding(.horizontal, 16).padding(.vertical, 12)
+          .background {
+            if opaque {
+              RoundedRectangle(cornerRadius: 19).fill(Color(uiColor: .secondarySystemBackground))
+            } else {
+              Color.clear.glassEffect(.regular, in: .rect(cornerRadius: 19))
+            }
+          }
+          .padding(.horizontal, Layout.margin).padding(.top, 8)
+          .allowsHitTesting(false)
+          .transition(reduce ? .opacity : .move(edge: .top).combined(with: .opacity))
+          .accessibilityIdentifier("playerNotice")
+      }
+    }.animation(reduce ? nil : .smooth(duration: 0.3), value: player.notice)
   }
 }

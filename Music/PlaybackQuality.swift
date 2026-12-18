@@ -6,6 +6,16 @@ struct QualityPolicy: Equatable {
   /// Levels to try, best first.
   var ladder: [String]
   var preloadsNext: Bool
+  var preloadsLocal: Bool
+  private var ceiling: String? = nil
+
+  func levels(manual: String?) -> [String] {
+    guard let manual else { return ladder }
+    if let ceiling, Self.rank(manual) > Self.rank(ceiling) { return Self.ladder(from: ceiling) }
+    return Self.ladder(from: manual)
+  }
+
+  func allowsPreload(local: Bool) -> Bool { local ? preloadsLocal : preloadsNext }
 
   static let order = ["jymaster", "hires", "lossless", "exhigh", "standard"]
   /// Choices in settings; "auto" means the best the account can play.
@@ -33,14 +43,17 @@ struct QualityPolicy: Equatable {
     let wifi = prefs.string(forKey: "quality.wifi") ?? "auto"
     let cell = prefs.string(forKey: "quality.cellular") ?? "auto"
     var choice = cellular ? cell : wifi
-    if cellular && prefs.bool(forKey: "quality.wifiOnlyHigh") {
+    let wifiOnly = cellular && prefs.bool(forKey: "quality.wifiOnlyHigh")
+    if wifiOnly {
       choice = QualityPolicy.ladder(from: choice).first { ["exhigh", "standard"].contains($0) } ?? "exhigh"
     }
     // Low Data Mode, or degrading after network trouble, keeps to standard quality.
-    if constrained && (prefs.object(forKey: "quality.degrade") as? Bool ?? true) { choice = "standard" }
+    let lowData = constrained && (prefs.object(forKey: "quality.degrade") as? Bool ?? true)
+    if lowData { choice = "standard" }
     let preload = prefs.object(forKey: "preload.next") as? Bool ?? true
     let preloadCell = prefs.bool(forKey: "preload.cellular")
-    return QualityPolicy(ladder: ladder(from: choice), preloadsNext: preload && (!cellular || preloadCell))
+    return QualityPolicy(ladder: ladder(from: choice), preloadsNext: preload && (!cellular || preloadCell),
+                         preloadsLocal: preload, ceiling: lowData ? "standard" : wifiOnly ? "exhigh" : nil)
   }
 
   @MainActor static var current: QualityPolicy {
@@ -57,30 +70,35 @@ struct TransitionSettings: Equatable {
     case gapless
     /// The songs overlap, one fading out as the next fades in.
     case crossfade
+    case autoMix
+    var mixes: Bool { self == .crossfade || self == .autoMix }
     var title: String {
       switch self {
       case .off: "关闭"
       case .gapless: "无缝播放"
       case .crossfade: "交叉渐变"
+      case .autoMix: "AutoMix"
       }
     }
   }
   var mode: Mode = .gapless
   /// Crossfade length in seconds (1–12).
   var seconds: Double = 6
+  var adaptive = false
   /// Albums played in order keep their original segues, never crossfaded.
   var keepAlbumSegues = true
   /// Evens out loudness using the gain NetEase sends with each link.
   var normalize = false
 
   /// Seconds of overlap; zero unless crossfading.
-  var fade: Double { mode == .crossfade ? seconds : 0 }
+  var fade: Double { mode.mixes ? seconds : 0 }
 
   @MainActor static func load(_ prefs: UserDefaults = .musicPreferences) -> TransitionSettings {
     var t = TransitionSettings()
     if let raw = prefs.object(forKey: "transition.mode") as? Int, let m = Mode(rawValue: raw) { t.mode = m }
     if let s = prefs.object(forKey: "transition.seconds") as? Double { t.seconds = min(12, max(1, s)) }
     if let keep = prefs.object(forKey: "transition.album") as? Bool { t.keepAlbumSegues = keep }
+    t.adaptive = prefs.bool(forKey: "transition.adaptive")
     t.normalize = prefs.bool(forKey: "transition.normalize")
     return t
   }
@@ -91,13 +109,37 @@ struct TransitionSettings: Equatable {
     guard let a = previous, let b = next, let album = a.albumID, album == b.albumID,
       let n = a.trackNumber, let m = b.trackNumber
     else { return false }
-    return m == n + 1 && (a.disc ?? "1") == (b.disc ?? "1") || (m == 1 && (Int(b.disc ?? "") ?? 0) == (Int(a.disc ?? "") ?? 0) + 1)
+    let first = AlbumDisc.key(a.disc), second = AlbumDisc.key(b.disc)
+    if first == second { return m == n + 1 }
+    guard let i = Int(first), let j = Int(second), j > 1, i == j - 1 else { return false }
+    return m == 1 || m == n + 1
+  }
+
+  /// Never shorten a preview. A known vocal boundary limits how far the mix can extend.
+  func overlap(outgoing: Double, incoming: Double?, lastWordEnd: Double?, firstWord: Double?,
+               preview: Bool) -> Double {
+    guard mode.mixes, !preview, outgoing.isFinite, outgoing > 0 else { return 0 }
+    let shorter = min(outgoing, incoming ?? outgoing)
+    if mode != .autoMix && !adaptive { return shorter > seconds * 2.5 ? seconds : 0 }
+    guard shorter >= 12 else { return 0 }
+    var result = min(seconds, shorter * 0.1)
+    if let end = lastWordEnd, end > 0, end <= outgoing + 1 {
+      result = min(result, max(0, outgoing - end))
+    }
+    if let start = firstWord, start >= 0 { result = min(result, start) }
+    return result >= 0.8 ? result : 0
   }
 
   /// Equal-power curve: volumes for the outgoing and incoming song at progress `t` (0…1).
   static func equalPower(_ t: Double) -> (out: Double, in: Double) {
     let x = min(1, max(0, t))
     return (cos(x * .pi / 2), sin(x * .pi / 2))
+  }
+
+  /// Half a decibel per 40 ms tick, with no overshoot at either end.
+  static func ramp(from current: Float, to target: Float) -> Float {
+    let ratio: Float = 1.0592537
+    return target < current ? max(target, current / ratio) : min(target, current * ratio)
   }
 
   /// Volume multiplier for NetEase's loudness gain (dB). Never boosts past full volume.
@@ -107,14 +149,35 @@ struct TransitionSettings: Equatable {
   }
 }
 
+extension AudioSample.Output {
+  var title: String {
+    switch self {
+    case .none: "未连接"
+    case .speaker: "内置扬声器"
+    case .receiver: "听筒"
+    case .headphones: "有线耳机"
+    case .bluetooth: "蓝牙"
+    case .airplay: "AirPlay"
+    case .car: "车载音响"
+    case .usb: "USB 音频"
+    case .other: "其他设备"
+    }
+  }
+}
+
 /// What is playing now, at which quality, with the audio details the stream reports.
 private struct CurrentSource: View {
+  @AppStorage("transition.normalize", store: .musicPreferences) private var normalize = false
   @Environment(Player.self) private var player
   var body: some View {
     Section {
       if player.current.isOnline {
         LabeledContent(player.current.title, value: player.current.source)
+        LabeledContent("音频输出", value: player.audioOutput.title)
         LabeledContent("实际音质", value: player.qualityLabel).accessibilityIdentifier("actualQuality")
+        if normalize, player.streamMedia != nil {
+          LabeledContent("响度调整", value: String(format: "%.1f dB", 20 * log10(player.appliedLoudness)))
+        }
         if let media = player.streamMedia {
           if media.isPreview {
             Label("当前为试听片段，完整播放需要对应的会员权益", systemImage: "exclamationmark.circle")
@@ -158,7 +221,9 @@ private struct ManualQuality: View {
             HStack {
               Text(QualityLevel.label(level)).foregroundStyle(.primary)
               Spacer()
-              if (player.manualLevel ?? player.streamMedia?.level) == level {
+              if player.pendingLevel == level {
+                ProgressView().controlSize(.small).accessibilityLabel("正在切换音质")
+              } else if player.streamMedia?.level == level {
                 Image(systemName: "checkmark").foregroundStyle(.pink)
               }
             }
@@ -167,7 +232,7 @@ private struct ManualQuality: View {
       } header: {
         Text("切换当前歌曲音质")
       } footer: {
-        Text("从当前位置以所选音质重新载入；账号或歌曲不支持时会自动使用下一档可用音质。")
+        Text("新音源准备好后从当前进度切换，勾选表示实际音质。实际音质以网易云返回为准，切换失败时保留原音源。")
       }
     }
   }
@@ -176,18 +241,18 @@ private struct ManualQuality: View {
 struct QualityView: View {
   @Environment(\.dismiss) private var dismiss
   var body: some View {
-    NavigationStack {
-      List {
-        CurrentSource()
-        ManualQuality()
-        NavigationLink("播放与音质设置") { PlaybackPreferences() }
-      }.navigationTitle("音源与音质").navigationBarTitleDisplayMode(.inline)
-        .toolbar { Button("完成") { dismiss() } }
-    }
+    List {
+      CurrentSource()
+      ManualQuality()
+      NavigationLink("播放与音质设置") { PlaybackPreferences() }
+    }.navigationTitle("音源与音质").navigationBarTitleDisplayMode(.inline)
+      .overlay(alignment: .top) { PlaybackNotice() }
+      .toolbar { Button("完成") { dismiss() } }
   }
 }
 
 struct PlaybackPreferences: View {
+  @Environment(Player.self) private var player
   @AppStorage("quality.wifi", store: .musicPreferences) private var wifi = "auto"
   @AppStorage("quality.cellular", store: .musicPreferences) private var cellular = "auto"
   @AppStorage("quality.download", store: .musicPreferences) private var download = "lossless"
@@ -197,6 +262,7 @@ struct PlaybackPreferences: View {
   @AppStorage("preload.cellular", store: .musicPreferences) private var preloadCell = false
   @AppStorage("transition.mode", store: .musicPreferences) private var mode = TransitionSettings.Mode.gapless.rawValue
   @AppStorage("transition.seconds", store: .musicPreferences) private var seconds = 6.0
+  @AppStorage("transition.adaptive", store: .musicPreferences) private var adaptive = false
   @AppStorage("transition.album", store: .musicPreferences) private var keepAlbum = true
   @AppStorage("transition.normalize", store: .musicPreferences) private var normalize = false
   @AppStorage("autoRecommend", store: .musicPreferences) private var autoRecommend = false
@@ -229,16 +295,19 @@ struct PlaybackPreferences: View {
       } header: {
         Text("预加载")
       } footer: {
-        Text("在当前歌曲结束前缓冲下一首的开头，让切歌更快、无缝播放和交叉渐变更可靠。关闭后只提前获取链接；开启交叉渐变时，仍会在淡入前几秒缓冲下一首。")
+        Text("在当前歌曲结束前缓冲下一首的开头，让切歌更快、无缝播放、交叉渐变和 AutoMix 更可靠。蜂窝网络限制不影响已下载歌曲。关闭预加载后只提前获取链接；使用交叉渐变或 AutoMix 时，仍会在淡入前几秒缓冲下一首。")
       }
       Section {
         Picker("歌曲衔接", selection: $mode) {
           ForEach(TransitionSettings.Mode.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
         }.pickerStyle(.segmented).accessibilityIdentifier("transitionMode")
-        if mode == TransitionSettings.Mode.crossfade.rawValue {
+        if TransitionSettings.Mode(rawValue: mode)?.mixes == true {
+          if mode == TransitionSettings.Mode.crossfade.rawValue {
+            Toggle("自适应渐变", isOn: $adaptive)
+          }
           VStack(alignment: .leading) {
             HStack {
-              Text("渐变时长")
+              Text(adaptive || mode == TransitionSettings.Mode.autoMix.rawValue ? "最长渐变时间" : "渐变时长")
               Spacer()
               Text("\(Int(seconds)) 秒").monospacedDigit().foregroundStyle(.secondary)
             }
@@ -248,19 +317,27 @@ struct PlaybackPreferences: View {
         CrossfadePreview(mode: TransitionSettings.Mode(rawValue: mode) ?? .gapless, seconds: seconds)
           .frame(height: 86).listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
         Toggle("专辑顺序播放时保留原始衔接", isOn: $keepAlbum)
-        LabeledContent("AutoMix 智能衔接", value: "暂不提供")
       } header: {
         Text("歌曲衔接")
       } footer: {
-        Text("交叉渐变使用等功率曲线，两首歌同时播放。按专辑顺序播放的连续曲目始终无缝衔接。AutoMix 需要分析节拍、能量与首尾静音，在线音频流暂无法可靠完成这些分析，因此没有用普通渐变冒充，待技术验证后再提供。")
+        if mode == TransitionSettings.Mode.autoMix.rawValue {
+          Text("AutoMix 分析已缓存或已下载的前奏和尾奏，结合歌词避开演唱。节拍接近时，下一首在衔接时最多变速 2%，保持音高。节拍差异大时不重叠，分析不足时使用短渐变。")
+        } else if mode == TransitionSettings.Mode.crossfade.rawValue {
+          Text(adaptive
+            ? "根据曲长和已有的逐字歌词缩短渐变，尽量避开人声。间隔太短或歌曲仅供试听时不重叠。"
+            : "前一首淡出时，下一首逐渐响起。试听片段不重叠。")
+        } else if mode == TransitionSettings.Mode.gapless.rawValue {
+          Text("开启预加载后，播放器会提前准备下一首，尽量减少切歌间隔。")
+        }
       }
       Section {
         Toggle("响度均衡", isOn: $normalize)
+          .onChange(of: normalize) { player.normalizationChanged() }
         LabeledContent("均衡器", value: "暂不支持")
       } header: {
         Text("声音")
       } footer: {
-        Text("响度均衡使用网易云随音源返回的增益值调低过响的歌曲，不会超过原始音量；没有返回增益的歌曲保持原样。均衡器需要实时音频处理，当前播放管线暂不支持。")
+        Text("优先使用网易云返回的增益值，缺失时根据已缓存或下载的开头片段估算响度，只降低音量。均衡器需要实时音频处理，当前播放管线暂不支持。")
       }
       Section {
         Toggle("播放完毕后自动推荐", isOn: $autoRecommend)
@@ -273,16 +350,17 @@ struct PlaybackPreferences: View {
 
 /// Two waveforms showing how songs meet: a gap, a clean cut, or an equal-power overlap.
 struct CrossfadePreview: View {
+  @Environment(\.scenePhase) private var scene
   let mode: TransitionSettings.Mode
   let seconds: Double
   @Environment(\.accessibilityReduceMotion) private var reduce
   var body: some View {
-    TimelineView(.animation(minimumInterval: 1 / 30, paused: reduce)) { context in
+    TimelineView(.animation(minimumInterval: 1 / 30, paused: reduce || scene != .active)) { context in
       Canvas { ctx, size in
         let phase = reduce ? 0 : context.date.timeIntervalSinceReferenceDate
         let bars = 64
         let w = size.width / CGFloat(bars)
-        let overlap = mode == .crossfade ? CGFloat(seconds / 12) * 0.45 + 0.08 : (mode == .gapless ? 0 : -0.06)
+        let overlap = mode.mixes ? CGFloat(seconds / 12) * 0.45 + 0.08 : (mode == .gapless ? 0 : -0.06)
         let split = 0.5
         for i in 0..<bars {
           let x = CGFloat(i) / CGFloat(bars)
@@ -308,5 +386,32 @@ struct CrossfadePreview: View {
         }
       }
     }.accessibilityLabel("衔接预览：" + mode.title).accessibilityIdentifier("crossfadePreview")
+  }
+}
+
+/// Numeric CD labels share an identity. Named sides retain the publisher's order.
+enum AlbumDisc {
+  static func key(_ label: String?) -> String {
+    let value = (label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if value.isEmpty { return "1" }
+    let upper = value.uppercased()
+    for prefix in ["DISC", "CD", ""] where upper.hasPrefix(prefix) {
+      let digits = upper.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+      if let n = Int(digits), n > 0 { return String(n) }
+    }
+    return value
+  }
+
+  static func ordered(_ tracks: [MusicTrack]) -> [MusicTrack] {
+    var seen = Set<String>()
+    var keys = tracks.map { key($0.disc) }.filter { seen.insert($0).inserted }
+    if keys.allSatisfy({ Int($0) != nil }) { keys.sort { (Int($0) ?? 0) < (Int($1) ?? 0) } }
+    let grouped = Dictionary(grouping: tracks) { key($0.disc) }
+    return keys.flatMap { label -> [MusicTrack] in
+      let disc = grouped[label] ?? []
+      let numbers = disc.compactMap(\.trackNumber)
+      guard Set(numbers).count == disc.count else { return disc }
+      return disc.sorted { ($0.trackNumber ?? 0) < ($1.trackNumber ?? 0) }
+    }
   }
 }

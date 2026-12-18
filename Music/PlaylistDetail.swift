@@ -11,11 +11,14 @@ struct CloudPlaylist: View {
   @State private var detail: CloudPlaylistDetail?
   @State private var message: String?
   @State private var retry = 0
-  @State private var filter = ""
-  @State private var sort = Sort.original
+  @State private var loadVersion = 0
+  @State private var rows = Rows()
   @State private var selecting = false
   @State private var picked = Set<Int>()
   @State private var adding = false
+  @State private var confirmRemoval = false
+  @State private var removal = [Song]()
+  @State private var removing = false
   @State private var editing = false
   @State private var confirmDelete = false
   @State private var expanded = false
@@ -25,24 +28,46 @@ struct CloudPlaylist: View {
 
   enum Sort: String, CaseIterable { case original = "默认顺序", title = "歌名", artist = "艺人", album = "专辑", duration = "时长" }
 
-  private var allSongs: [Song] { OnlineCatalog.shared.songs(for: detail?.tracks ?? []) }
-  private var songs: [Song] {
-    var list = allSongs
-    let key = filter.trimmingCharacters(in: .whitespaces)
-    if !key.isEmpty {
-      list = list.filter {
-        $0.title.localizedCaseInsensitiveContains(key) || $0.artist.localizedCaseInsensitiveContains(key)
-          || ($0.remote?.album?.localizedCaseInsensitiveContains(key) ?? false)
+  // Keep the playback order and the filtered selection in sync without sorting on every tap.
+  @MainActor struct Rows {
+    private(set) var original = [Song]()
+    private(set) var durationMS = 0
+    private(set) var ordered = [Song]()
+    private(set) var visible = [Song]()
+    private(set) var visibleIDs = Set<Int>()
+    var filter = "" { didSet { if filter != oldValue { applyFilter() } } }
+    var sort = Sort.original { didSet { if sort != oldValue { reorder() } } }
+
+    mutating func replace(_ tracks: [MusicTrack]) {
+      original = OnlineCatalog.shared.songs(for: tracks)
+      durationMS = tracks.reduce(0) { $0 + ($1.durationMS ?? 0) }
+      reorder()
+    }
+
+    private mutating func reorder() {
+      switch sort {
+      case .original: ordered = original
+      case .title: ordered = original.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+      case .artist: ordered = original.sorted { $0.artist.localizedStandardCompare($1.artist) == .orderedAscending }
+      case .album:
+        ordered = original.map { ($0, $0.remote?.album ?? "") }
+          .sorted { $0.1.localizedStandardCompare($1.1) == .orderedAscending }.map { $0.0 }
+      case .duration:
+        ordered = original.map { ($0, $0.remote?.durationMS ?? 0) }
+          .sorted { $0.1 < $1.1 }.map { $0.0 }
       }
+      applyFilter()
     }
-    switch sort {
-    case .original: break
-    case .title: list.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-    case .artist: list.sort { $0.artist.localizedStandardCompare($1.artist) == .orderedAscending }
-    case .album: list.sort { ($0.remote?.album ?? "").localizedStandardCompare($1.remote?.album ?? "") == .orderedAscending }
-    case .duration: list.sort { ($0.remote?.durationMS ?? 0) < ($1.remote?.durationMS ?? 0) }
+
+    private mutating func applyFilter() {
+      visible = filter.isEmpty ? ordered : LibrarySongs.match(ordered, query: filter)
+      visibleIDs = Set(visible.map(\.id))
     }
-    return list
+  }
+
+  private var selectedSongs: [Song] { rows.ordered.filter { picked.contains($0.id) } }
+  private var source: String {
+    (detail?.list.isOfficialChart == true ? "排行榜 · " : "歌单 · ") + (detail?.list.name ?? name)
   }
   private var own: Bool { cloud.owns(id) }
   private var isChart: Bool { detail?.list.isOfficialChart == true || detail?.lastRanks.isEmpty == false }
@@ -50,16 +75,17 @@ struct CloudPlaylist: View {
   var body: some View {
     List {
       if let detail {
-        header(detail).listRowSeparator(.hidden).listRowBackground(Color.clear)
+        let songs = rows.visible
+        header(detail, songs: songs).listRowSeparator(.hidden).listRowBackground(Color.clear)
         if !detail.complete {
           Label("已显示 \(detail.tracks.count) / \(detail.trackIDs.count) 首，部分歌曲暂未返回详情", systemImage: "exclamationmark.circle")
             .font(.footnote).foregroundStyle(.secondary)
         }
         if songs.isEmpty {
-          Text(filter.isEmpty ? "暂无可显示的歌曲" : "歌单内没有找到「\(filter)」").foregroundStyle(.secondary)
+          Text(rows.filter.isEmpty ? "暂无可显示的歌曲" : "歌单内没有找到「\(rows.filter)」").foregroundStyle(.secondary)
         }
-        ForEach(Array(songs.enumerated()), id: \.element.id) { index, song in
-          row(song, index: index, detail: detail)
+        ForEach(songs.enumerated(), id: \.element.id) { index, song in
+          row(song, index: index, detail: detail, songs: songs)
         }
       } else if let message {
         ContentUnavailableView {
@@ -70,18 +96,18 @@ struct CloudPlaylist: View {
           Button("重试") { retry += 1 }
         }
       } else {
-        ProgressView("正在读取歌单").frame(maxWidth: .infinity)
+        CatalogLoading(title: "正在读取歌单").listRowBackground(Color.clear).listRowSeparator(.hidden)
       }
     }
-    .listStyle(.plain)
-    .environment(\.queueSource, (detail?.list.isOfficialChart == true ? "排行榜 · " : "歌单 · ") + (detail?.list.name ?? name))
+    .listStyle(.plain).scrollContentBackground(.hidden)
+    .environment(\.queueSource, source)
     .background { LinearGradient(colors: [tint.opacity(0.35), .clear], startPoint: .top, endPoint: .center).ignoresSafeArea() }
     .navigationTitle(detail?.list.name ?? name).navigationBarTitleDisplayMode(.inline)
-    .searchable(text: $filter, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "在歌单内搜索")
+    .searchable(text: $rows.filter, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "在歌单内搜索")
     .toolbar { toolbar }
     .safeAreaInset(edge: .bottom) { if selecting { batchBar } }
     .sheet(isPresented: $adding) {
-      NavigationStack { AddToPlaylist(songs: allSongs.filter { picked.contains($0.id) }) }
+      NavigationStack { AddToPlaylist(songs: selectedSongs) }
     }
     .sheet(isPresented: $editing) {
       if let list = detail?.list {
@@ -105,6 +131,23 @@ struct CloudPlaylist: View {
     } message: {
       Text("将从你的网易云账号中删除这个歌单。")
     }
+    .confirmationDialog("从「\(detail?.list.name ?? name)」移除 \(removal.count) 首歌曲？", isPresented: $confirmRemoval, titleVisibility: .visible) {
+      Button("从歌单移除", role: .destructive) {
+        let tracks = removal
+        removing = true
+        Task {
+          defer { removing = false }
+          guard own else { return }
+          do {
+            try await cloud.removeSongs(tracks, from: id)
+            picked.subtract(tracks.map(\.id))
+            retry += 1
+          } catch {
+            player.problem = "未能从歌单移除：" + StreamDeck.describe(error)
+          }
+        }
+      }
+    }
     .task(id: retry) { await load() }
     .refreshable { await load() }
     .onReceive(NotificationCenter.default.publisher(for: .playlistChanged)) { note in
@@ -113,40 +156,50 @@ struct CloudPlaylist: View {
   }
 
   private func load() async {
+    loadVersion += 1
+    let version = loadVersion
     message = nil
     let service = player.cloud.service
     do {
       let value = try await service.playlistDetail(id)
-      try Task.checkCancellation()
+      guard !Task.isCancelled, version == loadVersion else { return }
+      rows.replace(value.tracks)
       detail = value
+      if selecting { picked.formIntersection(rows.original.map(\.id)) }
       if let url = value.list.cover, let image = await OnlineCatalog.image(url, size: 160) {
+        guard !Task.isCancelled, version == loadVersion else { return }
         tint = Color(uiColor: image.dominantColor)
       }
     } catch {
-      if !Task.isCancelled && detail == nil {
+      guard !Task.isCancelled, version == loadVersion else { return }
+      if detail != nil {
+        player.show("歌单未能更新，已保留上次内容")
+      } else {
         // Fall back to the older public route before giving up.
         if let basic = try? await service.playlist(id, browser: personal ? service.browser : nil) {
+          guard version == loadVersion, !Task.isCancelled else { return }
           var list = CloudList(id: id, name: basic.title)
           list.trackCount = basic.tracks.count
+          rows.replace(basic.tracks)
           detail = CloudPlaylistDetail(
             list: list, tracks: basic.tracks, trackIDs: basic.tracks.compactMap { Int64($0.id.rawID) },
             lastRanks: [:], commentCount: nil, shareCount: nil)
         } else {
+          guard version == loadVersion, !Task.isCancelled else { return }
           message = StreamDeck.describe(error)
         }
       }
     }
   }
 
-  @ViewBuilder private func row(_ song: Song, index: Int, detail: CloudPlaylistDetail) -> some View {
-    let showRank = isChart && sort == .original && filter.isEmpty
-    let raw = song.remote.flatMap { Int64($0.id.rawID) }
+  @ViewBuilder private func row(_ song: Song, index: Int, detail: CloudPlaylistDetail, songs: [Song]) -> some View {
+    let showRank = isChart && rows.sort == .original && rows.filter.isEmpty
+    let raw = showRank ? song.remote.flatMap { Int64($0.id.rawID) } : nil
     let change: Int? = raw.flatMap { detail.lastRanks[$0] }.map { $0 - index }
     HStack(spacing: 10) {
       if selecting {
         Image(systemName: picked.contains(song.id) ? "checkmark.circle.fill" : "circle")
           .foregroundStyle(picked.contains(song.id) ? Color.pink : .secondary).font(.title3)
-          .onTapGesture { toggle(song) }
       }
       SongRow(
         song: song, queue: songs, context: SongContext(playlistID: own ? id : nil),
@@ -157,19 +210,13 @@ struct CloudPlaylist: View {
     .onTapGesture { if selecting { toggle(song) } }
     .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
     .listRowBackground(Color.clear)
-    .swipeActions(edge: .trailing) {
-      if own && !selecting {
-        Button("移除", role: .destructive) {
-          Task {
-            do { try await cloud.removeSongs([song], from: id); retry += 1 } catch {
-              player.problem = "未能从歌单移除：" + StreamDeck.describe(error)
-            }
-          }
-        }
+    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+      if own && !selecting && !removing {
+        Button("移除") { removal = [song]; confirmRemoval = true }.tint(.red)
       }
     }
     .swipeActions(edge: .leading) {
-      Button("下一首播放") { player.playNext(song) }.tint(.indigo)
+      if !selecting { Button("下一首播放") { player.playNext(song) }.tint(.indigo) }
     }
   }
 
@@ -177,9 +224,9 @@ struct CloudPlaylist: View {
     if picked.contains(song.id) { picked.remove(song.id) } else { picked.insert(song.id) }
   }
 
-  private func header(_ detail: CloudPlaylistDetail) -> some View {
+  private func header(_ detail: CloudPlaylistDetail, songs: [Song]) -> some View {
     let list = detail.list
-    let total = detail.tracks.reduce(0) { $0 + ($1.durationMS ?? 0) }
+    let total = rows.durationMS
     return VStack(spacing: 14) {
       CloudCover(url: list.cover, seed: String(list.id), side: 210)
         .shadow(color: tint.opacity(0.45), radius: 22, y: 12)
@@ -218,7 +265,7 @@ struct CloudPlaylist: View {
             Task { await _ = cloud.setSaved(list, !saved) }
           }.accessibilityIdentifier("savePlaylist")
         }
-        DownloadMenuItem(songs: allSongs, compact: true)
+        DownloadMenuItem(songs: rows.original, compact: true)
         Button("评论" + (detail.commentCount.map { " \($0)" } ?? ""), systemImage: "text.bubble") { comments = true }
         if let url = URL(string: "https://music.163.com/playlist?id=\(id)") {
           ShareLink(item: url, subject: Text(list.name)) { Label("分享", systemImage: "square.and.arrow.up") }
@@ -230,8 +277,15 @@ struct CloudPlaylist: View {
   @ToolbarContentBuilder private var toolbar: some ToolbarContent {
     ToolbarItem(placement: .primaryAction) {
       Menu {
-        Picker("排序", selection: $sort) {
+        Picker("排序", selection: $rows.sort) {
           ForEach(Sort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+        if let detail, !selecting, !detail.tracks.isEmpty {
+          NavigationLink {
+            PlaylistCredits(tracks: detail.tracks)
+          } label: {
+            Label("歌单中的艺人与专辑", systemImage: "person.2")
+          }
         }
         Button(selecting ? "完成选择" : "批量选择", systemImage: "checklist") {
           selecting.toggle()
@@ -248,32 +302,45 @@ struct CloudPlaylist: View {
   }
 
   private var batchBar: some View {
-    let chosen = songs.filter { picked.contains($0.id) }
-    return HStack(spacing: 16) {
-      Button(picked.count == songs.count ? "取消全选" : "全选") {
-        picked = picked.count == songs.count ? [] : Set(songs.map(\.id))
-      }
-      Spacer()
-      Button("播放", systemImage: "play.fill") {
-        if let first = chosen.first { player.select(first, in: chosen) }
-      }.disabled(chosen.isEmpty)
-      Button("加入队列", systemImage: "text.line.last.and.arrowtriangle.forward") { player.enqueue(chosen) }
-        .disabled(chosen.isEmpty)
-      if cloud.account != nil {
-        Button("加到歌单", systemImage: "text.badge.plus") { adding = true }.disabled(chosen.isEmpty)
-      }
-      DownloadMenuItem(songs: chosen, compact: true).disabled(chosen.isEmpty)
-      if own {
-        Button("移除", systemImage: "minus.circle", role: .destructive) {
-          Task {
-            do { try await cloud.removeSongs(chosen, from: id); picked = []; retry += 1 } catch {
-              player.problem = "未能从歌单移除：" + StreamDeck.describe(error)
-            }
+    let chosen = selectedSongs
+    let visible = rows.visibleIDs
+    let allVisible = !visible.isEmpty && visible.isSubset(of: picked)
+    let hidden = picked.subtracting(visible).count
+    return VStack(spacing: 10) {
+      HStack {
+        Button(allVisible ? "取消全选" : "全选") {
+          if allVisible { picked.subtract(visible) } else { picked.formUnion(visible) }
+        }.disabled(visible.isEmpty)
+        Spacer()
+        Text(hidden == 0 ? "已选 \(chosen.count) 首" : "已选 \(chosen.count) 首，含筛选外 \(hidden) 首")
+          .foregroundStyle(.secondary)
+        Spacer()
+        Button("完成") { selecting = false; picked = [] }
+      }.font(.subheadline)
+      HStack {
+        Button("播放", systemImage: "play.fill") {
+          if let first = chosen.first { player.select(first, in: chosen, from: source) }
+        }
+        Spacer()
+        Button("接下来播放", systemImage: "text.insert") { player.playNext(chosen) }
+        Spacer()
+        Button("加入队列", systemImage: "text.line.last.and.arrowtriangle.forward") { player.enqueue(chosen) }
+        if cloud.account != nil {
+          Spacer()
+          Button("加到歌单", systemImage: "text.badge.plus") { adding = true }
+        }
+        Spacer()
+        DownloadMenuItem(songs: chosen, compact: true)
+        if own {
+          Spacer()
+          Button("移除", systemImage: "minus.circle", role: .destructive) {
+            removal = chosen
+            confirmRemoval = true
           }
-        }.disabled(chosen.isEmpty)
-      }
-    }.labelStyle(.iconOnly).font(.title3).padding(.horizontal, 20).padding(.vertical, 12)
-      .glassEffect().padding(.horizontal, 12)
+        }
+      }.labelStyle(.iconOnly).font(.title3).disabled(chosen.isEmpty)
+    }.disabled(removing).padding(.horizontal, 20).padding(.vertical, 12)
+      .glassEffect(in: .rect(cornerRadius: 24)).padding(.horizontal, 12)
   }
 
   static func count(_ n: Double) -> String {
@@ -346,5 +413,63 @@ extension UIImage {
     UIColor(red: CGFloat(pixel[0]) / 255, green: CGFloat(pixel[1]) / 255, blue: CGFloat(pixel[2]) / 255, alpha: 1)
       .getHue(&h, saturation: &s, brightness: &b, alpha: &a)
     return UIColor(hue: h, saturation: min(1, s * 1.25 + 0.1), brightness: max(0.45, min(0.9, b)), alpha: 1)
+  }
+}
+
+@MainActor struct PlaylistIndex {
+  let artists: [CloudArtist]
+  let albums: [CloudAlbum]
+
+  init(_ tracks: [MusicTrack]) {
+    var seen = Set<Int64>()
+    artists = tracks.flatMap { $0.artists ?? [] }.compactMap { person in
+      guard let id = person.id, id > 0, seen.insert(id).inserted else { return nil }
+      return CloudArtist(id: id, name: person.name)
+    }
+    albums = CloudService.albums(from: tracks)
+  }
+}
+
+private struct PlaylistCredits: View {
+  let tracks: [MusicTrack]
+  @Environment(CloudConnection.self) private var cloud
+  @State private var query = ""
+  @State private var albumsSelected = false
+
+  var body: some View {
+    let index = PlaylistIndex(tracks)
+    let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let artists = index.artists.filter { key.isEmpty || $0.name.localizedStandardContains(key) }
+    let albums = index.albums.filter { key.isEmpty || $0.name.localizedStandardContains(key) }
+    List {
+      Picker("分类", selection: $albumsSelected) {
+        Text("艺人 · \(artists.count)").tag(false)
+        Text("专辑 · \(albums.count)").tag(true)
+      }.pickerStyle(.segmented).listRowSeparator(.hidden)
+      if albumsSelected ? albums.isEmpty : artists.isEmpty {
+        if key.isEmpty {
+          ContentUnavailableView("暂无可查看的信息", systemImage: "music.note")
+        } else {
+          ContentUnavailableView.search(text: key)
+        }
+      } else if albumsSelected {
+        ForEach(albums) { album in
+          NavigationLink {
+            CloudAlbumView(album: album)
+          } label: {
+            HStack(spacing: 12) {
+              CloudCover(url: album.cover, seed: String(album.id), side: 52)
+              Text(album.name).lineLimit(2)
+            }
+          }
+        }
+      } else {
+        ForEach(artists) { artist in
+          ArtistRow(artist: cloud.collections.artists.first { $0.id == artist.id } ?? artist)
+        }
+      }
+    }.listStyle(.plain).navigationTitle("歌单中的艺人与专辑")
+      .navigationBarTitleDisplayMode(.inline)
+      .searchable(text: $query, prompt: albumsSelected ? "搜索专辑" : "搜索艺人")
   }
 }

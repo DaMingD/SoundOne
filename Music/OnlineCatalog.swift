@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import ImageIO
 
 /// Online tracks join the app as ordinary `Song`s with negative IDs, so queues, history,
 /// favorites, artwork and the player treat them like catalog songs. Metadata is kept on
@@ -48,6 +49,7 @@ final class OnlineCatalog: @unchecked Sendable {
       }
     }
     for track in saved { insert(track) }
+    dirty = false
   }
 
   private func slot(for id: TrackID) -> Int? {
@@ -67,7 +69,12 @@ final class OnlineCatalog: @unchecked Sendable {
     lastUse[slot] = clock
     let old = tracks[slot]
     // Keep known artwork, album and details when a lighter record (search hit) arrives later.
-    tracks[slot] = track.merged(over: old)
+    if old == track { return slot }
+    let merged = track.merged(over: old)
+    guard old != merged else { return slot }
+    dirty = true
+    tracks[slot] = merged
+    if let old, old.artwork != merged.artwork { Self.images.removeObject(forKey: NSNumber(value: slot)) }
     ids[track.id] = slot
     return slot
   }
@@ -82,6 +89,7 @@ final class OnlineCatalog: @unchecked Sendable {
   }
 
   func songs(for tracks: [MusicTrack]) -> [Song] {
+    guard !tracks.isEmpty else { return [] }
     lock.lock()
     let slots = tracks.map { insert($0) }
     lock.unlock()
@@ -111,6 +119,12 @@ final class OnlineCatalog: @unchecked Sendable {
     }
   }
 
+  func clearLyricMemory() {
+    lock.lock()
+    lyrics.removeAll()
+    lock.unlock()
+  }
+
   func cachedLyrics(_ id: Int) -> [String]? {
     lock.lock()
     defer { lock.unlock() }
@@ -131,10 +145,11 @@ final class OnlineCatalog: @unchecked Sendable {
     lock.unlock()
   }
 
+  private var dirty = false
   private var pending = false
   private func persistSoon() {
     lock.lock()
-    guard !pending else {
+    guard dirty, !pending else {
       lock.unlock()
       return
     }
@@ -146,6 +161,7 @@ final class OnlineCatalog: @unchecked Sendable {
       writer.async { [self] in
         lock.lock()
         pending = false
+        dirty = false
         trim(keeping: keep)
         let snapshot = order.compactMap { tracks[$0] }
         lock.unlock()
@@ -154,6 +170,9 @@ final class OnlineCatalog: @unchecked Sendable {
           try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
           try data.write(to: file, options: .atomic)
         } catch {
+          lock.lock()
+          dirty = true
+          lock.unlock()
           NSLog("online catalog save failed: \(error.localizedDescription)")
         }
       }
@@ -220,8 +239,23 @@ final class OnlineCatalog: @unchecked Sendable {
       at: coverFolder, includingPropertiesForKeys: [.fileSizeKey])) ?? []
     return files.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
   }
-  static func clearCovers() {
-    try? FileManager.default.removeItem(at: coverFolder)
+  private static let coverLock = NSLock()
+  private static var coverGeneration = 0
+  static func clearCovers() -> Bool {
+    let discarded = coverFolder.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+    do {
+      try coverLock.withLock {
+        coverGeneration += 1
+        releaseCoverMemory()
+        if FileManager.default.fileExists(atPath: coverFolder.path) {
+          try FileManager.default.moveItem(at: coverFolder, to: discarded)
+        }
+      }
+      if FileManager.default.fileExists(atPath: discarded.path) { try FileManager.default.removeItem(at: discarded) }
+      return true
+    } catch { return false }
+  }
+  static func releaseCoverMemory() {
     images.removeAllObjects()
     byURL.removeAllObjects()
   }
@@ -230,13 +264,32 @@ final class OnlineCatalog: @unchecked Sendable {
 
   static func cachedImage(_ id: Int) -> UIImage? { images.object(forKey: NSNumber(value: id)) }
 
-  func loadImage(_ id: Int) async -> UIImage? {
+  func loadImage(_ id: Int, thumbnail: Bool = false) async -> UIImage? {
+    guard !Task.isCancelled else { return nil }
     if let hit = Self.cachedImage(id) { return hit }
-    guard let base = track(id)?.artwork, let image = await Self.image(base, size: 600) else {
-      return nil
+    guard let item = track(id) else { return nil }
+    let size = thumbnail ? 160 : 600
+    let local = await DownloadCenter.shared.coverURL(for: item.id)
+    guard !Task.isCancelled else { return nil }
+    let image: UIImage
+    if let local, let saved = Self.localCover(local, size: size) {
+      guard await DownloadCenter.shared.coverURL(for: item.id) == local else { return nil }
+      image = saved
+    } else if let base = item.artwork, let fetched = await Self.image(base, size: size) {
+      image = fetched
+    } else { return nil }
+    guard !Task.isCancelled, track(id)?.artwork == item.artwork else { return nil }
+    if !thumbnail {
+      Self.images.setObject(image, forKey: NSNumber(value: id), cost: Int(image.size.width * image.size.height * 4))
     }
-    Self.images.setObject(
-      image, forKey: NSNumber(value: id), cost: Int(image.size.width * image.size.height * 4))
+    return image
+  }
+
+  private static func localCover(_ url: URL, size: Int) -> UIImage? {
+    let key = ("local:" + url.path + "@\(size)") as NSString
+    if let image = byURL.object(forKey: key) { return image }
+    guard let data = try? Data(contentsOf: url), let image = decodeCover(data, size: size) else { return nil }
+    byURL.setObject(image, forKey: key, cost: Int(image.size.width * image.size.height * 4))
     return image
   }
 
@@ -246,25 +299,44 @@ final class OnlineCatalog: @unchecked Sendable {
     return cache
   }()
 
+  /// Decode at the requested pixel size even when a host returns an original image.
+  static func decodeCover(_ data: Data, size: Int) -> UIImage? {
+    guard size > 0, let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: size,
+      kCGImageSourceShouldCacheImmediately: true
+    ]
+    guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+    return UIImage(cgImage: thumbnail)
+  }
+
   /// Downloads a NetEase cover at a given size. Every pN image host serves the same paths,
   /// but from some networks individual hosts time out or lack newer covers. Requests go
   /// through `CoverNetwork`: identical requests share one fetch, the total number in flight is
   /// capped, and other hosts are tried one by one after a short delay instead of all at once.
   /// `cached: false` skips the memory and disk caches (tests use it to exercise the network).
   static func image(_ base: URL, size: Int, cached: Bool = true) async -> UIImage? {
-    guard var parts = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
+    guard !Task.isCancelled, size > 0, var parts = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
     parts.scheme = "https"
     parts.queryItems = [URLQueryItem(name: "param", value: "\(size)y\(size)")]
     let key = (parts.path + "@\(size)") as NSString
     let file = coverFile(key as String)
+    let generation = coverLock.withLock { coverGeneration }
     if cached {
       if let hit = byURL.object(forKey: key) { return hit }
-      if let data = try? Data(contentsOf: file), let saved = UIImage(data: data) {
-        let ready = await saved.byPreparingForDisplay() ?? saved
-        byURL.setObject(ready, forKey: key, cost: Int(ready.size.width * ready.size.height * 4))
-        return ready
+      var files = [file]
+      if size < 600 { files.append(coverFile(parts.path + "@600")) }
+      for source in files {
+        guard !Task.isCancelled else { return nil }
+        if let data = try? Data(contentsOf: source), let ready = decodeCover(data, size: size) {
+          byURL.setObject(ready, forKey: key, cost: Int(ready.size.width * ready.size.height * 4))
+          return ready
+        }
       }
     }
+    guard !Task.isCancelled else { return nil }
     var hosts = [parts.host ?? ""] + (1...6).map { "p\($0).music.126.net" }
     hosts = hosts.enumerated().filter { hosts.firstIndex(of: $0.element) == $0.offset }.map(\.element)
       .filter { $0.hasSuffix(".music.126.net") }
@@ -275,11 +347,16 @@ final class OnlineCatalog: @unchecked Sendable {
       copy.host = host
       return copy.url
     }
-    guard let found, let image = UIImage(data: found) else { return nil }
-    try? FileManager.default.createDirectory(at: coverFolder, withIntermediateDirectories: true)
-    try? found.write(to: file, options: .atomic)
-    let ready = await image.byPreparingForDisplay() ?? image
-    byURL.setObject(ready, forKey: key, cost: Int(ready.size.width * ready.size.height * 4))
+    guard !Task.isCancelled, let found else { return nil }
+    if cached, let hit = byURL.object(forKey: key) { return hit }
+    guard let ready = decodeCover(found, size: size), !Task.isCancelled else { return nil }
+    guard cached else { return ready }
+    coverLock.withLock {
+      guard generation == coverGeneration else { return }
+      try? FileManager.default.createDirectory(at: coverFolder, withIntermediateDirectories: true)
+      try? found.write(to: file, options: .atomic)
+      byURL.setObject(ready, forKey: key, cost: Int(ready.size.width * ready.size.height * 4))
+    }
     return ready
   }
 
@@ -311,9 +388,13 @@ actor CoverNetwork {
   /// At most this many hosts are tried for one cover.
   let maxHosts: Int
   private let fetch: @Sendable (URL) async -> Data?
-  private var inflight = [String: Task<Data?, Never>]()
+  private struct Request {
+    let task: Task<Data?, Never>
+    var readers: Set<UUID>
+  }
+  private var inflight = [String: Request]()
   private var running = 0
-  private var waiting = [CheckedContinuation<Void, Never>]()
+  private var waiting = [(id: UUID, continuation: CheckedContinuation<Bool, Never>)]()
   /// The host that answered last; tried first next time.
   private(set) var preferred: String?
   /// Hosts that just failed, tried last for a while.
@@ -331,13 +412,29 @@ actor CoverNetwork {
 
   /// One fetch per key, however many views ask for it at the same time.
   func data(key: String, hosts: [String], url: @escaping @Sendable (String) -> URL?) async -> Data? {
-    if let task = inflight[key] { return await task.value }
-    let order = Array(ordered(hosts).prefix(maxHosts))
-    let task = Task { await self.hedged(order, url: url) }
-    inflight[key] = task
-    let result = await task.value
-    inflight[key] = nil
-    return result
+    guard !Task.isCancelled else { return nil }
+    let reader = UUID()
+    let task: Task<Data?, Never>
+    if let existing = inflight[key] {
+      task = existing.task
+      inflight[key]?.readers.insert(reader)
+    } else {
+      let order = Array(ordered(hosts).prefix(maxHosts))
+      task = Task { await self.hedged(order, url: url) }
+      inflight[key] = Request(task: task, readers: [reader])
+    }
+    return await withTaskCancellationHandler {
+      let result = await task.value
+      detach(reader, key: key)
+      return Task.isCancelled ? nil : result
+    } onCancel: {
+      Task { await self.detach(reader, key: key) }
+    }
+  }
+
+  private func detach(_ reader: UUID, key: String) {
+    guard inflight[key]?.readers.remove(reader) != nil, inflight[key]?.readers.isEmpty == true else { return }
+    inflight.removeValue(forKey: key)?.task.cancel()
   }
 
   /// Known-good host first, resting hosts last, otherwise the given order.
@@ -358,10 +455,10 @@ actor CoverNetwork {
     return await withTaskGroup(of: Outcome.self) { group in
       var pending = 0
       func launch() -> Bool {
-        guard let host = rest.popFirst(), let target = url(host) else { return false }
+        guard !Task.isCancelled, let host = rest.popFirst(), let target = url(host) else { return false }
         pending += 1
         group.addTask { [self] in
-          await self.acquire()
+          guard await self.acquire() else { return .done(host, nil) }
           defer { Task { await self.release() } }
           guard !Task.isCancelled else { return .done(host, nil) }
           await self.count()
@@ -375,6 +472,7 @@ actor CoverNetwork {
       }
       guard launch() else { return nil }
       while let outcome = await group.next() {
+        guard !Task.isCancelled else { return nil }
         switch outcome {
         case .timer:
           // Slow host: bring in the next one, keeping the slow one going.
@@ -405,12 +503,23 @@ actor CoverNetwork {
     peak = max(peak, running)
   }
 
-  private func acquire() async {
+  private func acquire() async -> Bool {
+    guard !Task.isCancelled else { return false }
     if running < limit {
       running += 1
-      return
+      return true
     }
-    await withCheckedContinuation { waiting.append($0) }
+    let id = UUID()
+    return await withTaskCancellationHandler {
+      await withCheckedContinuation { waiting.append((id, $0)) }
+    } onCancel: {
+      Task { await self.cancelWaiter(id) }
+    }
+  }
+
+  private func cancelWaiter(_ id: UUID) {
+    guard let index = waiting.firstIndex(where: { $0.id == id }) else { return }
+    waiting.remove(at: index).continuation.resume(returning: false)
   }
 
   private func release() {
@@ -418,7 +527,7 @@ actor CoverNetwork {
       running -= 1
     } else {
       // Hand the slot straight to the next waiter.
-      waiting.removeFirst().resume()
+      waiting.removeFirst().continuation.resume(returning: true)
     }
   }
 }

@@ -71,10 +71,10 @@ enum CloudRadioMode: String, CaseIterable {
 
 /// Public and personal NetEase feeds used by Browse, Roam and Search.
 extension CloudService {
-  func newSongs() async throws -> [MusicTrack] {
+  func newSongs(area: Int = 0) async throws -> [MusicTrack] {
     struct Reply: Decodable { let data: [CloudSong]? }
     let reply = try await fetch(
-      Reply.self, "/api/v1/discovery/new/songs", ["areaId": 0, "total": true])
+      Reply.self, "/api/v1/discovery/new/songs", ["areaId": area, "total": true])
     return try await withCovers((reply.data ?? []).map(\.track))
   }
 

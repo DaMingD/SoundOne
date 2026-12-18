@@ -1,6 +1,20 @@
 import SwiftUI
 
 /// 漫游: NetEase's personal radio as an endless, swipeable stream.
+enum RadioSelection {
+  static let standard = ["私人漫游", "探索新歌", "熟悉的歌", "心动模式", "我喜欢的音乐"]
+  static let themes = MusicTheme.scenes.map(\.id) + MusicTheme.styles
+  static func category(_ index: Int) -> String? {
+    guard index >= standard.count, index < standard.count + themes.count else { return nil }
+    return themes[index - standard.count]
+  }
+
+  static func prioritize(_ songs: [Song], avoiding recent: [Int]) -> [Song] {
+    let heard = Set(recent.prefix(20))
+    return songs.filter { !heard.contains($0.id) } + songs.filter { heard.contains($0.id) }
+  }
+}
+
 enum HeartMix {
   static func songs(seed: Song, recommendations: [Song]) -> [Song] {
     var seen = Set([seed.id])
@@ -41,7 +55,18 @@ struct RoamView: View {
   @State private var lastSkip: Song?
   @State private var undoTimer: Task<Void, Never>?
   @AppStorage("radioLyrics") private var lyrics = true
-  let channels = ["私人漫游", "探索新歌", "熟悉的歌", "心动模式", "我喜欢的音乐"]
+  private let channels = RadioSelection.standard + RadioSelection.themes.map { $0 + "漫游" }
+  @State private var heard: [Song] = []
+  private var reason: String {
+    if let category = RadioSelection.category(channel) { return "选自网易云「" + category + "」歌单" }
+    switch channel {
+    case 1: return "发现没听过的歌"
+    case 2: return "重温常听的歌"
+    case 3: return "红心歌曲和相似推荐"
+    case 4: return "随机播放红心歌曲"
+    default: return "根据听歌偏好推荐"
+    }
+  }
   private var songs: [Song] { pool.filter { !hidden.contains($0.id) } }
   private var deck: [Song] { player.roaming ? player.queue : songs }
   private var current: Song? {
@@ -53,36 +78,58 @@ struct RoamView: View {
     dependsOnLikes && (cloud.pending.contains(.likes) || (channel == 3 && cloud.pending.contains(.lists)))
   }
 
-  private var likedList: Int64? { cloud.lists.first(where: \.isLikedList)?.id }
   /// Heart mode always starts from a liked track.
-  private func batch(_ channel: Int) async throws -> [Song] {
+  private static func batch(_ channel: Int, player: Player, excluded: Set<Int>) async throws -> [Song] {
+    let cloud = player.cloud
     let service = cloud.service
+    let recent = player.activity.recentIDs
+    func available(_ song: Song) -> Bool {
+      !excluded.contains(song.id) && song.remote?.unplayable == nil
+    }
+    if let category = RadioSelection.category(channel) {
+      let batch = try await MusicTheme.picks(category, service: service)
+      let queued = Set(player.roaming ? player.queue.map(\.id) : [])
+      let fresh = batch.songs.filter { available($0) && !queued.contains($0.id) }
+      return Array(RadioSelection.prioritize(fresh, avoiding: recent).prefix(15))
+    }
     switch channel {
     case 0, 1, 2:
       let mode: CloudRadioMode = [.standard, .explore, .familiar][channel]
-      return OnlineCatalog.shared.songs(for: try await service.radio(mode))
+      let tracks = try await service.radio(mode)
+      try Task.checkCancellation()
+      let candidates = OnlineCatalog.shared.songs(for: tracks).filter { available($0) }
+      return channel == 2 ? candidates : RadioSelection.prioritize(candidates, avoiding: recent)
     case 3:
       guard cloud.likedLoaded else { throw RadioError.noList }
-      guard let seed = cloud.liked.randomElement(), let id = seed.remote?.id else {
-        throw RadioError.noLikes
+      guard !cloud.liked.isEmpty else { throw RadioError.noLikes }
+      let seeds = cloud.liked.filter { available($0) }
+      let avoid = Set(recent.prefix(20)).union(player.roaming ? player.queue.map(\.id) : [])
+      let fresh = seeds.filter { !avoid.contains($0.id) }
+      guard let seed = fresh.randomElement() ?? seeds.randomElement(), let id = seed.remote?.id else {
+        throw RadioError.noTracks
       }
-      guard let list = likedList else { throw RadioError.noList }
+      guard let list = cloud.lists.first(where: \.isLikedList)?.id else { throw RadioError.noList }
       let related = try await service.heartMode(seed: id, list: list)
-      let mix = HeartMix.songs(seed: seed, recommendations: OnlineCatalog.shared.songs(for: related))
+      try Task.checkCancellation()
+      let candidates = OnlineCatalog.shared.songs(for: related).filter { available($0) }
+      let mix = HeartMix.songs(seed: seed, recommendations: RadioSelection.prioritize(candidates, avoiding: recent))
       guard mix.count > 1 else { throw RadioError.noTracks }
       return mix
     default:
       guard cloud.likedLoaded else { throw RadioError.noList }
       guard !cloud.liked.isEmpty else { throw RadioError.noLikes }
-      return cloud.liked.shuffled()
+      return Shuffle.order(cloud.liked.filter { available($0) }, avoiding: recent)
     }
   }
   private func feed(_ channel: Int) -> (@MainActor () async -> [Song])? {
-    guard channel < 4 else { return nil }
+    guard channel != 4 else { return nil }
     let accountID = cloud.account?.userID
-    return {
-      guard cloud.account?.userID == accountID else { return [] }
-      return ((try? await batch(channel)) ?? []).filter { !hidden.contains($0.id) }
+    let exclusions = $hidden
+    return { [weak player] in
+      guard let player, player.cloud.account?.userID == accountID,
+        let songs = try? await Self.batch(channel, player: player, excluded: exclusions.wrappedValue),
+        !Task.isCancelled, player.cloud.account?.userID == accountID else { return [] }
+      return songs.filter { !exclusions.wrappedValue.contains($0.id) }
     }
   }
   private func reload() async {
@@ -93,6 +140,7 @@ struct RoamView: View {
     if owner != user {
       dismissUndo(commit: false)
       hidden.removeAll()
+      heard = []
       pool = []
       loadedChannel = nil
       if player.roaming { player.restoreQueue() }
@@ -104,19 +152,17 @@ struct RoamView: View {
     failure = nil
     defer { if !Task.isCancelled { loading = false } }
     do {
-      let next = try await batch(selected)
+      let next = try await Self.batch(selected, player: player, excluded: loadedChannel == selected ? hidden : [])
       try Task.checkCancellation()
       guard selected == channel, user == cloud.account?.userID, token == revision else { return }
-      if loadedChannel != selected { hidden.removeAll() }
-      let visible = next.filter { !hidden.contains($0.id) }
+      let visible = loadedChannel == selected ? next.filter { !hidden.contains($0.id) } : next
       guard let first = visible.first else { throw RadioError.noTracks }
+      if loadedChannel != selected { hidden.removeAll() }
       pool = next
       loadedChannel = selected
       loadedRevision = token
       if player.roaming {
-        let resume = player.playing
-        player.startRoaming(first, in: visible, feed: feed(selected))
-        if !resume { player.pauseIfPlaying() }
+        player.startRoaming(first, in: visible, source: channels[selected], autoplay: player.playbackRequested, feed: feed(selected))
       }
     } catch {
       guard !Task.isCancelled else { return }
@@ -165,7 +211,7 @@ struct RoamView: View {
     if player.roaming {
       var queue = player.queue.filter { $0.id != song.id }
       queue.insert(song, at: queue.firstIndex(of: player.current) ?? 0)
-      player.startRoaming(song, in: queue, feed: feed(channel))
+      player.startRoaming(song, in: queue, source: channels[channel], feed: feed(channel))
     }
     dismissUndo(commit: false)
   }
@@ -175,7 +221,7 @@ struct RoamView: View {
       player.move(delta)
     } else if !songs.isEmpty {
       player.startRoaming(
-        songs[(songs.count + delta) % songs.count], in: songs, feed: feed(channel))
+        songs[(songs.count + delta) % songs.count], in: songs, source: channels[channel], feed: feed(channel))
     }
   }
 
@@ -233,7 +279,7 @@ struct RoamView: View {
     )
     .onTapGesture(count: 2) {
       if !player.favorites.contains(song.id) { player.like(song) }
-      burst += 1
+      if player.favorites.contains(song.id) { burst += 1 }
     }
     .sensoryFeedback(.impact(weight: .light), trigger: burst)
   }
@@ -243,7 +289,7 @@ struct RoamView: View {
       let w = g.size.width
       let h = g.size.height
       let side = min(w * 0.72, h * 0.413)
-      let running = player.roaming && player.playing
+      let running = player.roaming && player.advancing && !reduce
       VStack(alignment: .leading, spacing: 0) {
         header.padding(.top, 10)
         if cloud.account == nil {
@@ -281,7 +327,7 @@ struct RoamView: View {
               .frame(maxWidth: .infinity, minHeight: 38)
           }
           Spacer(minLength: 6)
-          controls(song, running: running)
+          controls(song)
         } else if loading || waitingForLibrary {
           Spacer()
           ProgressView("正在准备漫游").frame(maxWidth: .infinity)
@@ -337,24 +383,62 @@ struct RoamView: View {
         .onDisappear { dismissUndo(); loading = false }
     }
     .task(id: "\(channel)-\(cloud.account?.userID ?? "")-\(waitingForLibrary)-\(revision)") { await reload() }
+    .onChange(of: player.roaming && player.advancing ? player.current.id : nil, initial: true) { _, id in
+      guard let id, owner == cloud.account?.userID else { return }
+      heard.removeAll { $0.id == id }
+      heard.insert(player.current, at: 0)
+      if heard.count > 50 { heard.removeLast() }
+    }
     .onChange(of: player.current.id) { seeking = nil }
     .environment(\.colorScheme, .dark).foregroundStyle(.white).buttonStyle(.plain)
     .sheet(isPresented: $settings) {
       NavigationStack {
         Form {
           Toggle("显示歌词", isOn: $lyrics)
-          Button("恢复已跳过的歌曲（\(hidden.count)）") { hidden.removeAll() }.disabled(hidden.isEmpty)
+          if !heard.isEmpty {
+            NavigationLink("本次漫游听过的歌") {
+              ScrollView { SongList(songs: heard).padding() }.navigationTitle("本次漫游")
+                .environment(\.queueSource, "漫游记录")
+            }
+          }
+          if !hidden.isEmpty {
+            Section {
+              ForEach(hidden.sorted(), id: \.self) { id in
+                HStack {
+                  Text(Song.find(id)?.title ?? "已跳过的歌曲").lineLimit(1)
+                  Spacer()
+                  Button("恢复") { hidden.remove(id) }.buttonStyle(.borderless)
+                }
+              }
+              Button("全部恢复") { hidden.removeAll() }
+            } header: { Text("当前频道已跳过") } footer: {
+              Text("恢复后可再次推荐，不会撤销已同步到网易云的反馈。")
+            }
+          }
           Text("上滑封面切到下一首，下滑回到上一首，双击封面喜欢。轻点回转箭头恢复原来的播放队列。").font(.footnote)
             .foregroundStyle(.secondary)
         }.navigationTitle("漫游偏好").toolbar { Button("完成") { settings = false } }
-      }.presentationDetents([.medium])
+      }.presentationDetents([.medium, .large])
     }
     .sheet(isPresented: $comments) {
       if let song = current {
         NavigationStack {
-          SongComments(song: song).padding(.horizontal, 16)
+          SongComments(song: song)
             .navigationTitle(song.title + " · 评论").navigationBarTitleDisplayMode(.inline)
         }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+      }
+    }
+  }
+
+  private func channelButtons(_ range: Range<Int>) -> some View {
+    ForEach(range, id: \.self) { i in
+      Button {
+        guard i != channel else { return }
+        dismissUndo()
+        channel = i
+      } label: {
+        if i == channel { Label(channels[i], systemImage: "checkmark") }
+        else { Text(channels[i]) }
       }
     }
   }
@@ -362,18 +446,12 @@ struct RoamView: View {
   private var header: some View {
     HStack {
       Menu {
-        ForEach(channels.indices, id: \.self) { i in
-          Button {
-            dismissUndo()
-            guard i != channel else { return }
-            channel = i
-          } label: {
-            if i == channel {
-              Label(channels[i], systemImage: "checkmark")
-            } else {
-              Text(channels[i])
-            }
-          }
+        channelButtons(0..<RadioSelection.standard.count)
+        Menu("场景与心情") {
+          channelButtons(RadioSelection.standard.count..<(RadioSelection.standard.count + MusicTheme.scenes.count))
+        }
+        Menu("音乐风格") {
+          channelButtons((RadioSelection.standard.count + MusicTheme.scenes.count)..<channels.count)
         }
       } label: {
         VStack(alignment: .leading, spacing: 3) {
@@ -381,7 +459,7 @@ struct RoamView: View {
             Text(channels.indices.contains(channel) ? channels[channel] : channels[0]).font(.title.bold())
             Image(systemName: "chevron.down").font(.caption.bold()).opacity(0.65)
           }
-          Text(["根据听歌偏好推荐", "发现没听过的歌", "重温常听的歌", "红心歌曲和相似推荐", "随机播放红心歌曲"][channels.indices.contains(channel) ? channel : 0])
+          Text(reason)
             .font(.subheadline).opacity(0.71)
         }
       }
@@ -434,7 +512,8 @@ struct RoamView: View {
     }
   }
 
-  private func controls(_ song: Song, running: Bool) -> some View {
+  private func controls(_ song: Song) -> some View {
+    let requested = player.roaming && player.playbackRequested
     let liked = player.favorites.contains(song.id)
     return HStack {
       Button(channel < 3 ? "不感兴趣" : "本次跳过", systemImage: "hand.thumbsdown") { hide(song) }
@@ -447,10 +526,15 @@ struct RoamView: View {
       Button {
         if player.roaming { player.toggle() } else { skip(0) }
       } label: {
-        Image(systemName: running ? "pause.fill" : "play.fill").font(.title).frame(
+        Image(systemName: requested ? "pause.fill" : "play.fill").font(.title).frame(
           width: 60, height: 60
         ).crystal()
-      }.accessibilityIdentifier("radioPlay").accessibilityLabel(running ? "暂停" : "播放")
+      }.accessibilityIdentifier("radioPlay").accessibilityLabel(requested ? "暂停" : "播放")
+        .overlay(alignment: .bottom) {
+          if player.roaming && (player.waitingForNetwork || player.buffering) {
+            ProgressView().controlSize(.small).allowsHitTesting(false)
+          }
+        }
       Spacer()
       Button("下一首", systemImage: "forward.fill") {
         if deck.count > 1 { skip(1) } else { revision += 1 }

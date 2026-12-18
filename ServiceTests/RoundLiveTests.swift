@@ -233,3 +233,70 @@ extension RoundLiveTests {
     print("LIVE download", free.title, record.size, record.level ?? "-", record.format ?? "-")
   }
 }
+
+extension RoundLiveTests {
+  func testLiveOrderedAlbumTransition() async throws {
+    let service = CloudService()
+    let tracks = try await service.albumInfo(3121318).tracks
+    let pair = try XCTUnwrap(zip(tracks, tracks.dropFirst()).first {
+      $0.unplayable == nil && $1.unplayable == nil && TransitionSettings.continuesAlbum($0, $1)
+    })
+    func deck(_ track: MusicTrack) -> StreamDeck {
+      let deck = StreamDeck(track: track) { id in
+        try await service.playback(for: id, levels: ["standard"])
+      }
+      deck.volume = 0
+      return deck
+    }
+    let first = deck(pair.0), second = deck(pair.1)
+    defer { first.stop(); second.stop() }
+    first.enableContinuousQueue()
+    first.preload()
+    second.prefetch()
+    let deadline = ContinuousClock.now + .seconds(25)
+    while (!first.isReady || second.resource == nil) && ContinuousClock.now < deadline {
+      if let failure = first.failure ?? second.failure { return XCTFail(failure) }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    XCTAssertTrue(first.isReady)
+    XCTAssertNotNil(second.resource)
+    guard first.resource?.isPreview == false && second.resource?.isPreview == false else {
+      throw XCTSkip("Need two full, publicly available album tracks")
+    }
+    let length = try XCTUnwrap(first.duration)
+    var handedOver = false
+    first.onEnd = { [weak first] in handedOver = first?.transferQueue(to: second) == true }
+    first.play(from: max(0, length - 6))
+    let seekDeadline = ContinuousClock.now + .seconds(10)
+    while first.seeking && ContinuousClock.now < seekDeadline { try await Task.sleep(for: .milliseconds(50)) }
+    XCTAssertFalse(first.seeking)
+    XCTAssertTrue(first.enqueue(second))
+    let end = ContinuousClock.now + .seconds(16)
+    while (!handedOver || second.currentTime < 0.3) && ContinuousClock.now < end {
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    XCTAssertTrue(handedOver)
+    XCTAssertGreaterThanOrEqual(second.currentTime, 0.3)
+    XCTAssertNil(second.failure)
+  }
+}
+
+extension RoundLiveTests {
+  func testThemeAndReleasePages() async throws {
+    let service = CloudService()
+    let categories = try await service.playlistCategories()
+    let missing = Set(RadioSelection.themes).subtracting(categories.map(\.name))
+    XCTAssertTrue(missing.isEmpty, "未返回的分类 \(missing)")
+    let picks = try await MusicTheme.picks("民谣", service: service)
+    XCTAssertFalse(picks.songs.isEmpty)
+    XCTAssertEqual(Set(picks.songs.map(\.id)).count, picks.songs.count)
+    let songs = try await service.newSongs(area: 7)
+    XCTAssertFalse(songs.isEmpty)
+    let albums = try await service.newAlbumPage(offset: 0, area: "JP", limit: 5)
+    XCTAssertFalse(albums.isEmpty)
+    let first = try await service.hotArtists(offset: 0, limit: 5)
+    let next = try await service.hotArtists(offset: 5, limit: 5)
+    XCTAssertFalse(first.isEmpty)
+    XCTAssertFalse(Set(next.map(\.id)).subtracting(first.map(\.id)).isEmpty)
+  }
+}

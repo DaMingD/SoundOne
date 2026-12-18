@@ -8,6 +8,8 @@ struct CloudAlbumView: View {
   @Environment(Player.self) private var player
   @Environment(CloudConnection.self) private var cloud
   @State private var info: AlbumInfo?
+  @State private var songs: [Song] = []
+  @State private var credits = false
   @State private var failure: String?
   @State private var attempt = 0
   @State private var tint: Color = .pink
@@ -23,7 +25,7 @@ struct CloudAlbumView: View {
           Label("加载失败", systemImage: "wifi.exclamationmark")
         } description: { Text(failure) } actions: { Button("重试") { attempt += 1 } }
       } else {
-        ProgressView().frame(maxWidth: .infinity, minHeight: 300)
+        CatalogLoading(title: "正在读取专辑").frame(minHeight: 300)
       }
     }
     .background(
@@ -31,15 +33,21 @@ struct CloudAlbumView: View {
                      startPoint: .top, endPoint: .center).ignoresSafeArea())
     .navigationBarTitleDisplayMode(.inline)
     .environment(\.queueSource, "专辑 · " + (info?.album.name ?? album.name))
+    .sheet(isPresented: $credits) {
+      AlbumCredits(songs: songs, album: info?.album ?? album)
+    }
     .sheet(isPresented: $comments) {
       NavigationStack {
         CommentsView(thread: .album(album.id)).navigationTitle("专辑评论").navigationBarTitleDisplayMode(.inline)
       }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
     }
     .task(id: attempt) {
+      guard info == nil else { return }
       failure = nil
       do {
         let value = try await player.cloud.service.albumInfo(album.id)
+        try Task.checkCancellation()
+        songs = OnlineCatalog.shared.songs(for: value.tracks)
         info = value
         if let url = album.cover ?? value.album.cover, let image = await OnlineCatalog.image(url, size: 160) {
           tint = Color(uiColor: image.dominantColor)
@@ -50,10 +58,12 @@ struct CloudAlbumView: View {
 
   private func page(_ info: AlbumInfo) -> some View {
     let a = info.album
-    let songs = OnlineCatalog.shared.songs(for: info.tracks)
     let total = info.tracks.reduce(0) { $0 + ($1.durationMS ?? 0) }
-    let discs = Dictionary(grouping: songs) { $0.remote?.disc ?? "1" }
-    let discKeys = discs.keys.sorted { (Int($0) ?? 0) < (Int($1) ?? 0) }
+    let labels = Dictionary(info.tracks.map { ($0.id, AlbumDisc.key($0.disc)) }, uniquingKeysWith: { a, _ in a })
+    func discKey(_ song: Song) -> String { song.remote.flatMap { labels[$0.id] } ?? "1" }
+    let discs = Dictionary(grouping: songs, by: discKey)
+    var seen = Set<String>()
+    let discKeys = songs.map(discKey).filter { seen.insert($0).inserted }
     let best = info.tracks.compactMap(\.maxLevel).max { QualityPolicy.rank($0) < QualityPolicy.rank($1) }
     return VStack(spacing: 14) {
       CloudCover(url: album.cover ?? a.cover, seed: String(album.id), side: 240)
@@ -82,6 +92,11 @@ struct CloudAlbumView: View {
           }
         }.font(.footnote).foregroundStyle(.secondary)
       }
+      if !songs.isEmpty {
+        Button { credits = true } label: {
+          Label("制作人员", systemImage: "person.2").font(.subheadline.weight(.medium))
+        }.buttonStyle(.bordered).buttonBorderShape(.capsule).accessibilityIdentifier("albumCredits")
+      }
       if let text = a.description, !text.isEmpty {
         VStack(alignment: .leading, spacing: 4) {
           Text(text).font(.footnote).foregroundStyle(.secondary).lineLimit(expanded ? nil : 3)
@@ -106,13 +121,24 @@ struct CloudAlbumView: View {
           ShareLink(item: url, subject: Text(a.name)) { Label("分享", systemImage: "square.and.arrow.up") }
         }
       }.font(.subheadline).labelStyle(.titleAndIcon).buttonStyle(.borderless).tint(.primary)
-      VStack(alignment: .leading, spacing: 0) {
+      LazyVStack(alignment: .leading, spacing: 0) {
         ForEach(discKeys, id: \.self) { disc in
+          let tracks = discs[disc] ?? []
           if discKeys.count > 1 {
-            Text("CD \(disc)").font(.headline).padding(.top, 12).padding(.bottom, 4)
+            let title = Int(disc) == nil ? disc : "CD " + disc
+            HStack {
+              Text(title).font(.headline)
+              Text("\(tracks.count) 首").font(.caption).foregroundStyle(.secondary)
+              Spacer()
+              Button("播放本碟", systemImage: "play.circle.fill") {
+                guard let first = tracks.first else { return }
+                player.setMode(.sequence)
+                player.select(first, in: tracks, from: a.name + " · " + title)
+              }.font(.subheadline).tint(.pink)
+            }.padding(.top, 12).padding(.bottom, 4)
           }
-          ForEach(discs[disc] ?? []) { song in
-            AlbumTrackRow(song: song, queue: songs)
+          ForEach(tracks.enumerated(), id: \.element.id) { i, song in
+            AlbumTrackRow(song: song, queue: songs, position: i + 1)
             Divider().padding(.leading, 36)
           }
         }
@@ -128,6 +154,7 @@ struct CloudAlbumView: View {
 private struct AlbumTrackRow: View {
   let song: Song
   let queue: [Song]
+  let position: Int
   @Environment(Player.self) private var player
   @Environment(\.queueSource) private var source
   var body: some View {
@@ -138,9 +165,9 @@ private struct AlbumTrackRow: View {
       HStack(spacing: 12) {
         Group {
           if player.current == song {
-            Image(systemName: "waveform").symbolEffect(.variableColor, isActive: player.playing).foregroundStyle(.pink)
+            PlaybackWaveform().foregroundStyle(.pink)
           } else {
-            Text(t?.trackNumber.map(String.init) ?? "·").font(.body.monospacedDigit()).foregroundStyle(.secondary)
+            Text(String(t?.trackNumber ?? position)).font(.body.monospacedDigit()).foregroundStyle(.secondary)
           }
         }.frame(width: 24)
         VStack(alignment: .leading, spacing: 2) {
@@ -179,5 +206,37 @@ private struct MoreByArtist: View {
         albums = ((try? await player.cloud.service.artistAlbums(artistID, limit: 20).albums) ?? [])
           .filter { $0.id != excluding }
       }
+  }
+}
+
+private struct AlbumCredits: View {
+  let songs: [Song]
+  let album: CloudAlbum
+  @Environment(\.dismiss) private var dismiss
+  @State private var selected: Song?
+  var body: some View {
+    NavigationStack {
+      List {
+        Section {
+          Text(album.name).font(.headline)
+          if !album.by.isEmpty { LabeledContent("艺人", value: album.by) }
+          if let company = album.company, !company.isEmpty { LabeledContent("唱片公司", value: company) }
+        }
+        if let song = selected ?? songs.first {
+          Section {
+            Picker("曲目", selection: Binding(get: { song }, set: { selected = $0 })) {
+              ForEach(Array(songs.enumerated()), id: \.element.id) { i, track in
+                Text("\(i + 1) · \(track.title)").tag(track)
+              }
+            }.accessibilityIdentifier("creditTrack")
+            LabeledContent("演唱 / 演奏", value: song.artist)
+          } footer: {
+            Text("制作人员来自网易云歌词署名，按曲目展示。")
+          }
+          SongCredits(song: song, showStatus: true).id(song.id)
+        }
+      }.navigationTitle("制作人员").navigationBarTitleDisplayMode(.inline)
+        .toolbar { Button("完成") { dismiss() } }
+    }.presentationDragIndicator(.visible)
   }
 }

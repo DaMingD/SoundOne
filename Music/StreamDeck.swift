@@ -5,6 +5,25 @@ import AVFoundation
 @MainActor final class StreamDeck {
   enum FailureKind { case stalled, network, unavailable, refused, login, other }
 
+  let intro = MixProbe()
+  let outro = MixProbe()
+  private var lyricProbe: Task<Void, Never>?
+  private(set) var cachedIntro: RichLyrics?
+  func checkCachedIntro() {
+    guard lyricProbe == nil, ListeningCache.enabled(ListeningCache.lyricsKey) else { return }
+    let owner = DownloadCenter.shared.owner
+    let key = track.id.rawID
+    lyricProbe = Task { [weak self] in
+      guard let data = await ListeningCache.shared.read(owner, .lyrics, key: key),
+            !Task.isCancelled, owner == DownloadCenter.shared.owner else { return }
+      self?.cachedIntro = try? JSONDecoder().decode(RichLyrics.self, from: data)
+    }
+  }
+  func resetIntroLyrics() {
+    lyricProbe?.cancel()
+    lyricProbe = nil
+    cachedIntro = nil
+  }
   let track: MusicTrack
   private let resolveURL: (TrackID) async throws -> PlaybackResource
   private var player = AVPlayer()
@@ -17,7 +36,8 @@ import AVFoundation
   private var statusObserver: NSKeyValueObservation?
   private var wantsPlay = false
   private var startAt = 0.0
-  private var seekGeneration = 0
+  private(set) var seekGeneration = 0
+  var onSeekMiss: ((Double) -> Void)?
   private var seekInFlight = false
   private(set) var seeking = false
   private var lastRetry: Date?
@@ -37,12 +57,12 @@ import AVFoundation
     private var since = ContinuousClock.now
     private var previousSample: ContinuousClock.Instant?
     mutating func stalled(at seconds: Double, now: ContinuousClock.Instant = .now,
-                          maximumGap: Duration? = nil) -> Bool {
+                          maximumGap: Duration? = nil, threshold: Duration = .seconds(15)) -> Bool {
       // A suspended process did not observe the intervening playback clock.
       if let maximumGap, let previousSample, previousSample.duration(to: now) > maximumGap { anchor = nil }
       previousSample = now
       if let anchor, abs(anchor - seconds) < 0.05 {
-        return since.duration(to: now) >= .seconds(15)
+        return since.duration(to: now) >= threshold
       }
       anchor = seconds
       since = now
@@ -84,6 +104,13 @@ import AVFoundation
   /// Not producing sound: paused, stopped or not started.
   var isSilent: Bool { player.rate == 0 }
   #if DEBUG
+    func debugSeekMiss(at actual: Double) { finishSeek(actual: actual) }
+    func debugCacheItemFailure() -> Bool {
+      guard loader != nil else { return false }
+      itemFailed(URLError(.badServerResponse) as NSError, lastPosition: 0)
+      return nativeOnly
+    }
+    var debugRate: Float { player.rate }
     /// Tests only: behave as if the item failed.
     func debugFail(_ kind: FailureKind) {
       player.pause()
@@ -94,6 +121,10 @@ import AVFoundation
   #endif
 
   /// Whether the item is open and has audio buffered, so it can start at once.
+  var readyForHandoff: Bool {
+    !seeking && !stale && player.currentItem?.status == .readyToPlay
+  }
+
   var isReady: Bool {
     guard let item = player.currentItem, item.status == .readyToPlay else { return false }
     return item.isPlaybackLikelyToKeepUp || item.isPlaybackBufferFull
@@ -135,7 +166,11 @@ import AVFoundation
     return Date.now.timeIntervalSince(resolvedAt) > CloudSongURL.fallbackLifetime - 60
   }
 
-  func play(from seconds: Double) {
+  func restoreTempo() {
+    if player.rate > 0 && player.rate != 1 { player.rate = 1 }
+  }
+
+  func play(from seconds: Double, mixRate: Double = 1) {
     resetProgress()
     if player.currentItem?.status == .failed || failure != nil { dropItem() }
     wantsPlay = true
@@ -144,7 +179,13 @@ import AVFoundation
     failureCode = nil
     if player.currentItem != nil && !stale {
       if abs(currentTime - seconds) > 0.001 { seek(seconds) }
-      if !seeking { player.play() }
+      if !seeking {
+        if preloading && isReady {
+          if mixRate != 1 { player.currentItem?.audioTimePitchAlgorithm = .spectral }
+          player.playImmediately(atRate: Float(mixRate))
+        }
+        else { player.play() }
+      }
     } else {
       if stale { dropItem() }
       startAt = seconds
@@ -158,6 +199,8 @@ import AVFoundation
     player.pause()
     advancing = false
     if resolving != nil {
+      // A cancelled warm-up must become eligible again when playback resumes.
+      if resource == nil { preloading = false }
       resolving?.cancel()
       resolving = nil
       loadGeneration += 1
@@ -195,11 +238,20 @@ import AVFoundation
           self.runPendingSeek(retry: false)
           return
         }
-        self.seeking = false
-        self.resetProgress()
-        if self.wantsPlay { self.player.play() }
+        self.finishSeek(actual: actual)
       }
     }
+  }
+
+  private func finishSeek(actual: Double) {
+    seeking = false
+    resetProgress()
+    if !actual.isFinite || abs(actual - startAt) > 0.08 {
+      // Both exact seeks missed. Never leave the requested clock on a paused player.
+      startAt = actual.isFinite ? max(0, actual) : max(0, lastSample)
+      onSeekMiss?(startAt)
+    }
+    if wantsPlay { player.play() }
   }
 
   private func cancelSeek() {
@@ -229,6 +281,16 @@ import AVFoundation
     cancelSeek()
     cancelSuccessor()
     player.replaceCurrentItem(with: nil)
+    resetIntroLyrics()
+    intro.cancel()
+    outro.cancel()
+    loader = nil
+  }
+
+  private var pathGraceEnd: ContinuousClock.Instant?
+  func pathRestored() {
+    guard wantsPlay, resource?.isLocal == false, player.currentItem != nil else { return }
+    pathGraceEnd = ContinuousClock.now.advanced(by: .seconds(12))
   }
 
   /// Surfaces a failed item; called from the player's clock.
@@ -244,8 +306,11 @@ import AVFoundation
     }
     lastSample = sample
     guard player.currentItem?.status == .failed else {
+      let changed = pathGraceEnd.map { ContinuousClock.now < $0 } ?? false
       guard wantsPlay, !ended, player.currentItem != nil,
-            progressWatch.stalled(at: sample, maximumGap: .seconds(4)) else { return }
+        progressWatch.stalled(at: sample, maximumGap: .seconds(4),
+                              threshold: .seconds(changed ? 5 : 15)) else { return }
+      pathGraceEnd = nil
       let at = currentTime
       onStall?()
       if lastRetry.map({ Date.now.timeIntervalSince($0) >= 60 }) ?? true {
@@ -264,6 +329,14 @@ import AVFoundation
 
   private func itemFailed(_ error: NSError?, lastPosition: Double) {
     guard failure == nil else { return }
+    if loader != nil, !nativeOnly, wantsPlay || preloading, let media = resource {
+      nativeOnly = true
+      startAt = max(startAt, currentTime > 0 ? currentTime : lastPosition)
+      cancelSeek()
+      resetProgress()
+      attach(media)
+      return
+    }
     let status = player.currentItem?.errorLog()?.events.last?.errorStatusCode
     let cause: Error? = status.flatMap { [401, 403, 429].contains($0) ? LoginIssue.http($0) : nil } ?? error
     let kind = Self.kind(of: cause)
@@ -295,6 +368,10 @@ import AVFoundation
     cancelSeek()
     cancelSuccessor()
     player.replaceCurrentItem(with: nil)
+    resetIntroLyrics()
+    intro.cancel()
+    outro.cancel()
+    loader = nil
     if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
     if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
     failureObserver = nil
@@ -378,7 +455,7 @@ import AVFoundation
 
   // Only the active deck owns the audio queue. The successor resolves its URL without
   // opening a second stream, then takes ownership when AVFoundation changes items.
-  func enableAlbumQueue() {
+  func enableContinuousQueue() {
     guard player.currentItem == nil, !(player is AVQueuePlayer) else { return }
     let queue = AVQueuePlayer()
     queue.actionAtItemEnd = .pause
@@ -391,8 +468,14 @@ import AVFoundation
     guard let media = next.resource, !next.stale, !media.isPreview,
       let current = resource, !current.isPreview, next.player.currentItem == nil,
       player.currentItem?.status == .readyToPlay, wantsPlay, !seeking else { return false }
-    if let queued { return queued.status != .failed }
-    let item = Self.makeItem(media)
+    if let queued {
+      if queued.status != .failed { return true }
+      // Retry a failed cache-backed successor once through AVFoundation.
+      guard next.loader != nil, !next.nativeOnly else { return false }
+      cancelSuccessor()
+      next.nativeOnly = true
+    }
+    let item = next.makeItem(media)
     guard player.canInsert(item, after: player.currentItem) else { return false }
     queued = item
     player.insert(item, after: player.currentItem)
@@ -400,6 +483,16 @@ import AVFoundation
       Task { @MainActor in self?.checkSuccessor() }
     }
     player.actionAtItemEnd = .advance
+    return true
+  }
+
+  // Keep the already buffered item when the user skips near the end of a song.
+  func skipToSuccessor() -> Bool {
+    guard wantsPlay, !seeking, let queue = player as? AVQueuePlayer,
+      let queued, queued.status != .failed, queue.items().contains(where: { $0 === queued })
+    else { return false }
+    if queue.currentItem !== queued { queue.advanceToNextItem() }
+    checkSuccessor()
     return true
   }
 
@@ -432,8 +525,11 @@ import AVFoundation
     return true
   }
 
-  private static func makeItem(_ media: PlaybackResource) -> AVPlayerItem {
-    let asset = AVURLAsset(url: media.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+  private var loader: ListeningLoader? { willSet { loader?.cancel() } }
+  private var nativeOnly = false
+  private func makeItem(_ media: PlaybackResource) -> AVPlayerItem {
+    loader = nativeOnly ? nil : ListeningLoader(media, owner: DownloadCenter.shared.owner, track: track.id.rawID)
+    let asset = loader?.asset ?? AVURLAsset(url: media.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
     let item = AVPlayerItem(asset: asset)
     item.preferredForwardBufferDuration = 20
     return item
@@ -466,7 +562,7 @@ import AVFoundation
 
   private func attach(_ media: PlaybackResource) {
     cancelSuccessor()
-    let item = Self.makeItem(media)
+    let item = makeItem(media)
     observePlayback(item)
     player.replaceCurrentItem(with: item)
     seeking = startAt > 0

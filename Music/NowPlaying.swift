@@ -69,7 +69,7 @@ struct NowPlaying: View {
         }
         HStack(spacing: 12) {
           if panel != 0 {
-            Artwork(id: player.current.id, radius: 9).frame(width: 62, height: 62)
+            Artwork(id: player.current.id, radius: 9, thumbnail: true).frame(width: 62, height: 62)
               .matchedGeometryEffect(id: "cover", in: artworkSpace)
           }
           VStack(alignment: .leading, spacing: 3) {
@@ -115,10 +115,16 @@ struct NowPlaying: View {
               let lines = player.lyrics
               if player.richLyrics?.pureMusic == true {
                 ContentUnavailableView("纯音乐，请欣赏", systemImage: "music.note")
+              } else if lines.isEmpty && player.loadingLyrics {
+                ProgressView("正在加载歌词")
+              } else if lines.isEmpty && player.lyricsFailed {
+                ContentUnavailableView {
+                  Label("歌词加载失败", systemImage: "quote.bubble")
+                } actions: {
+                  Button("重新加载歌词") { player.retryLyrics() }.buttonStyle(.bordered)
+                }
               } else if lines.isEmpty {
-                ContentUnavailableView(
-                  player.lyricsFailed ? "歌词加载失败" : "暂无歌词", systemImage: "quote.bubble",
-                  description: Text(player.lyricsFailed ? "请检查网络后重新打开歌词。" : "这首歌暂时没有歌词。"))
+                ContentUnavailableView("暂无歌词", systemImage: "quote.bubble")
               } else {
                 LyricPreview(preview: seeking, lines: lines, times: player.lyricTimes,
                              rich: player.richLyrics?.lines).id(player.current.id)
@@ -172,8 +178,9 @@ struct NowPlaying: View {
           tab(1, "歌词", "quote.bubble")
           tab(2, "评论", "text.bubble")
           VStack(spacing: 3) {
-            OutputPicker().frame(width: 38, height: 34)
-            Text("AirPlay").font(.caption)
+            OutputPicker().frame(width: 44, height: 34)
+              .accessibilityLabel("选择音频输出，当前为" + player.audioOutput.title)
+            Text(player.bluetoothOutput ? "蓝牙" : "AirPlay").font(.caption)
           }.frame(maxWidth: .infinity).opacity(0.75)
           tab(3, "队列", "list.bullet")
         }.padding(.vertical, 16)
@@ -196,11 +203,12 @@ struct NowPlaying: View {
     .sheet(isPresented: $lyricSettings) {
       NavigationStack { LyricSettingsView(rich: player.richLyrics) }.presentationDetents([.medium, .large])
     }
+    .overlay(alignment: .top) { PlaybackNotice() }
     .preferredColorScheme(.dark).foregroundStyle(.white).tint(.white).buttonStyle(.plain)
   }
   func tab(_ n: Int, _ name: String, _ icon: String) -> some View {
     Button {
-      withAnimation(reduce ? nil : .smooth(duration: 0.44)) { panel = panel == n ? 0 : n }
+      panel = panel == n ? 0 : n
     } label: {
       VStack(spacing: 3) {
         Image(systemName: icon).symbolVariant(panel == n ? .fill : .none).font(.title2).frame(
@@ -213,6 +221,7 @@ struct NowPlaying: View {
 }
 
 struct SongProgress: View {
+  @Environment(\.scenePhase) private var phase
   @Environment(Player.self) private var player
   @Binding var seeking: Double?
   var radio = false
@@ -222,18 +231,28 @@ struct SongProgress: View {
     return String(format: "%d:%02d", n / 60, n % 60)
   }
   var body: some View {
-    let pos = seeking ?? player.position
+    let songID = player.current.id
+    TimelineView(.animation(minimumInterval: 1 / 20,
+                            paused: phase != .active || !player.advancing || seeking != nil)) { _ in
+      progress(songID: songID, pos: seeking ?? player.playbackTime)
+    }
+  }
+
+  private func progress(songID: Int, pos: Double) -> some View {
     VStack(spacing: 0) {
       PlaybackBar(
-        title: "播放进度", fraction: player.duration > 0 ? min(1, pos / player.duration) : 0, knob: true
+        title: "播放进度", fraction: player.duration > 0 ? min(1, pos / player.duration) : 0, knob: true,
+        cancel: { if songID == player.current.id { seeking = nil } }
       ) { fraction, ended in
+        guard songID == player.current.id else { return }
         if ended {
-          player.seek(fraction * player.duration)
+          player.seek(fraction * player.duration, for: songID)
           seeking = nil
         } else {
           seeking = fraction * player.duration
         }
-      }.disabled(player.duration <= 0)
+      }.id(songID).disabled(player.duration <= 0)
+        .onDisappear { seeking = nil }
       HStack {
         Text(time(pos)).accessibilityIdentifier("elapsedTime")
         Spacer()
@@ -241,11 +260,11 @@ struct SongProgress: View {
           Button {
             quality = true
           } label: {
-            Label(player.qualityLabel, systemImage: "waveform").font(.caption2).padding(
+            Label(player.mixLabel ?? player.qualityLabel, systemImage: "waveform").font(.caption2).padding(
               .horizontal, 9
             ).padding(.vertical, 5).background(.white.opacity(0.12), in: Capsule())
           }.sheet(isPresented: $quality) {
-            QualityView().presentationDetents([.medium])
+            NavigationStack { QualityView() }.presentationDragIndicator(.visible)
           }
         }
         Spacer()

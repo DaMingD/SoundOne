@@ -199,7 +199,7 @@ struct CloudLibrary: View {
             showingPlayer = true
           } label: {
             HStack {
-              Artwork(id: song.id, radius: 7).frame(width: 38, height: 38)
+              Artwork(id: song.id, radius: 7, thumbnail: true).frame(width: 38, height: 38)
               VStack(alignment: .leading) {
                 Text(song.title).font(.headline)
                 Text(player.buffering ? "正在缓冲…" : song.artist).font(.caption)

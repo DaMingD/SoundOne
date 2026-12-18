@@ -41,9 +41,14 @@ import XCTest
     app.buttons["skip"].tap()
     let daily = app.buttons["dailyCollection"]
     XCTAssertFalse(app.staticTexts["最近播放"].exists)
+    XCTAssertTrue(app.staticTexts["此刻听点"].waitForExistence(timeout: 5))
     XCTAssertTrue(daily.waitForExistence(timeout: 5))
     daily.tap()
     XCTAssertTrue(app.navigationBars["每日推荐"].waitForExistence(timeout: 4))
+    app.segmentedControls.buttons["风格推荐"].tap()
+    XCTAssertTrue(app.buttons["民谣"].waitForExistence(timeout: 3))
+    app.segmentedControls.buttons["默认推荐"].tap()
+    XCTAssertTrue(app.staticTexts["登录网易云音乐"].waitForExistence(timeout: 3))
     app.navigationBars.buttons.firstMatch.tap()
     app.buttons["heartMode"].tap()
     XCTAssertTrue(app.buttons["radioChannels"].waitForExistence(timeout: 5))
@@ -126,6 +131,44 @@ extension WelcomeTests {
 }
 
 extension WelcomeTests {
+  func testAutoMixSettings() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    openProfile(app)
+    app.buttons["播放与音质"].tap()
+    XCTAssertTrue(app.navigationBars["播放与音质"].waitForExistence(timeout: 4))
+    let mix = app.buttons["AutoMix"]
+    for _ in 0..<3 where !mix.isHittable { app.swipeUp() }
+    XCTAssertTrue(mix.isHittable)
+    mix.tap()
+    XCTAssertTrue(mix.isSelected)
+    XCTAssertTrue(app.sliders["fadeSeconds"].exists)
+    XCTAssertTrue(app.staticTexts["最长渐变时间"].exists)
+    snapshot("AutoMix", app)
+    app.buttons["无缝播放"].tap()
+    XCTAssertFalse(app.sliders["fadeSeconds"].exists)
+  }
+
+  func testCacheControls() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    openProfile(app)
+    app.buttons["storage"].tap()
+    XCTAssertTrue(app.buttons["usage-3"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["usage-4"].exists)
+    app.swipeUp()
+    let toggle = app.switches["播放时自动缓存"].firstMatch
+    XCTAssertTrue(toggle.waitForExistence(timeout: 4))
+    let initial = toggle.value as? String
+    toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.5)).tap()
+    XCTAssertNotEqual(toggle.value as? String, initial)
+    toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.5)).tap()
+    XCTAssertEqual(toggle.value as? String, initial)
+    XCTAssertTrue(app.switches["缓存逐字歌词与翻译"].firstMatch.exists)
+    XCTAssertTrue(app.buttons["清理全部缓存"].exists)
+    snapshot("缓存设置", app)
+  }
+
   func testStorage() {
     let app = launch()
     app.buttons["skip"].tap()
@@ -141,6 +184,7 @@ extension WelcomeTests {
     XCTAssertTrue(app.descendants(matching: .any)["usage-ring"].firstMatch.exists)
     snapshot("缓存", app)
     let clear = app.buttons["clearCovers"]
+    if !clear.isHittable { app.swipeUp() }
     if clear.isEnabled {
       clear.tap()
       app.buttons.matching(NSPredicate(format: "label BEGINSWITH '清理 '")).firstMatch.tap()
@@ -206,5 +250,136 @@ extension WelcomeTests {
     app.buttons["评论"].firstMatch.tap()
     XCTAssertTrue(app.descendants(matching: .any)["comment"].firstMatch.waitForExistence(timeout: 25))
     snapshot("评论", app)
+  }
+}
+
+extension WelcomeTests {
+  func testAllLibrarySongs() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    app.tabBars.buttons["资料库"].tap()
+    let all = app.buttons["library-allSongs"]
+    XCTAssertTrue(all.waitForExistence(timeout: 5))
+    all.tap()
+    XCTAssertTrue(app.navigationBars["全部歌曲"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["暂无歌曲"].waitForExistence(timeout: 5))
+    snapshot("全部歌曲", app)
+    app.navigationBars.buttons.firstMatch.tap()
+    app.buttons["editLibrary"].tap()
+    XCTAssertTrue(app.staticTexts["显示的分类"].waitForExistence(timeout: 4))
+    app.buttons["完成"].tap()
+    XCTAssertTrue(all.waitForExistence(timeout: 4))
+  }
+}
+
+extension WelcomeTests {
+  func testCommentReplies() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    app.tabBars.buttons.element(boundBy: 4).tap()
+    let field = app.textFields["searchInput"]
+    XCTAssertTrue(field.waitForExistence(timeout: 5))
+    field.tap()
+    field.typeText("Pianoboy\n")
+    app.buttons["scope-歌曲"].tap()
+    let song = app.buttons["song--139774"]
+    XCTAssertTrue(song.waitForExistence(timeout: 25))
+    song.press(forDuration: 1)
+    app.buttons["查看评论"].firstMatch.tap()
+    let replies = app.buttons["openReplies"].firstMatch
+    XCTAssertTrue(replies.waitForExistence(timeout: 16))
+    replies.tap()
+    XCTAssertTrue(app.staticTexts["floorTotal"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.descendants(matching: .any)["commentLikes"].firstMatch.waitForExistence(timeout: 12))
+    snapshot("楼中楼", app)
+    app.navigationBars["回复"].buttons.firstMatch.tap()
+    XCTAssertTrue(replies.waitForExistence(timeout: 5))
+    app.segmentedControls.buttons["最新"].tap()
+    XCTAssertTrue(app.descendants(matching: .any)["commentLikes"].firstMatch.waitForExistence(timeout: 12))
+  }
+}
+
+extension WelcomeTests {
+  func testAlbumCredits() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    app.tabBars.buttons.element(boundBy: 4).tap()
+    let field = app.textFields["searchInput"]
+    XCTAssertTrue(field.waitForExistence(timeout: 5))
+    field.tap()
+    field.typeText("认了吧\n")
+    app.buttons["scope-专辑"].tap()
+    let album = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'cloudAlbum-'")).firstMatch
+    XCTAssertTrue(album.waitForExistence(timeout: 20))
+    album.tap()
+    let credits = app.buttons["albumCredits"]
+    XCTAssertTrue(credits.waitForExistence(timeout: 20))
+    snapshot("专辑详情", app)
+    credits.tap()
+    XCTAssertTrue(app.navigationBars["制作人员"].waitForExistence(timeout: 5))
+    let track = app.buttons["creditTrack"].firstMatch
+    XCTAssertTrue(track.waitForExistence(timeout: 5))
+    track.tap()
+    let second = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '2 ·'")).firstMatch
+    XCTAssertTrue(second.waitForExistence(timeout: 4))
+    let name = second.label
+    second.tap()
+    XCTAssertTrue(track.waitForExistence(timeout: 4))
+    XCTAssertTrue(track.label.contains(name) || (track.value as? String)?.contains(name) == true)
+    _ = app.staticTexts["制作信息"].waitForExistence(timeout: 4)
+    snapshot("专辑署名", app)
+    app.buttons["完成"].firstMatch.tap()
+    XCTAssertTrue(credits.waitForExistence(timeout: 5))
+  }
+}
+
+extension WelcomeTests {
+  func testQueueBatch() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    app.tabBars.buttons.element(boundBy: 4).tap()
+    let field = app.textFields["searchInput"]
+    XCTAssertTrue(field.waitForExistence(timeout: 5))
+    field.tap()
+    field.typeText("Pianoboy\n")
+    app.buttons["scope-歌曲"].tap()
+    let play = app.buttons["playAll"].firstMatch
+    XCTAssertTrue(play.waitForExistence(timeout: 20))
+    play.tap()
+    app.tabBars.buttons["资料库"].tap()
+    let queue = app.buttons["library-queue"]
+    XCTAssertTrue(queue.waitForExistence(timeout: 5))
+    queue.tap()
+    app.buttons["queueMenu"].tap()
+    app.buttons["选择与排序"].tap()
+    let rows = app.cells
+    XCTAssertTrue(rows.element(boundBy: 4).waitForExistence(timeout: 5))
+    rows.element(boundBy: 4).tap()
+    rows.element(boundBy: 3).tap()
+    XCTAssertTrue(app.buttons["queueBatch"].isEnabled)
+    snapshot("队列多选", app)
+    app.buttons["queueBatch"].tap()
+    XCTAssertTrue(app.buttons["queueMoveToEnd"].isEnabled)
+    app.buttons["queueMoveToEnd"].tap()
+    let undo = app.buttons["undoQueueEdit"]
+    XCTAssertTrue(undo.waitForExistence(timeout: 5))
+    undo.tap()
+    XCTAssertFalse(undo.exists)
+  }
+}
+
+extension WelcomeTests {
+  func testDownloadTabs() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    app.tabBars.buttons["资料库"].tap()
+    let button = app.buttons["library-downloads"]
+    guard button.waitForExistence(timeout: 5) else { return XCTFail("找不到下载入口") }
+    button.tap()
+    let jobs = app.segmentedControls.buttons.matching(NSPredicate(format: "label BEGINSWITH '任务'")).firstMatch
+    guard jobs.waitForExistence(timeout: 5) else { return XCTFail("找不到下载任务") }
+    jobs.tap()
+    XCTAssertTrue(app.staticTexts["没有下载任务"].waitForExistence(timeout: 4))
+    XCTAssertTrue(app.switches["仅在 Wi-Fi 下下载"].firstMatch.exists)
   }
 }

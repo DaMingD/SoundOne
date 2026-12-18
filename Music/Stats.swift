@@ -143,7 +143,8 @@ private struct LocalStats: View {
             Capsule().fill(.pink.gradient).frame(width: 18, height: max(3, 90 * d.seconds / peak))
             Text(d.day, format: .dateTime.weekday(.narrow)).font(.caption2).foregroundStyle(.secondary)
           }.frame(maxWidth: .infinity).accessibilityElement(children: .ignore)
-            .accessibilityLabel(Text(d.day, format: .dateTime.weekday(.wide)) + Text(" " + minutes(d.seconds)))
+            .accessibilityLabel(Text(d.day, format: .dateTime.weekday(.wide)))
+            .accessibilityValue(minutes(d.seconds))
         }
       }.frame(height: 116).padding(.vertical, 6)
     } header: {

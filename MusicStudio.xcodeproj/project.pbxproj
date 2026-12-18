@@ -26,6 +26,9 @@
 		53AE93C60DC0A34DDE826E09 /* qq.png in Resources */ = {isa = PBXBuildFile; fileRef = A3797C4BAC7D4BAA013E16C1 /* qq.png */; };
 		53FD425A20A8FD64837FD35F /* PlayerLiveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D17B2ED45E69685F87C2ACB1 /* PlayerLiveTests.swift */; };
 		5FCCEBC271A256DF0E73D6C2 /* Storage.swift in Sources */ = {isa = PBXBuildFile; fileRef = D36DFD2E44ADCB851CEF81FF /* Storage.swift */; };
+		FFF00123456789ABCDE12345 /* ListeningCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFF00123456789ABCDE12346 /* ListeningCache.swift */; };
+		FFF00123456789ABCDE12355 /* AutoMix.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFF00123456789ABCDE12356 /* AutoMix.swift */; };
+		FFF00123456789ABCDE12365 /* LibraryShelf.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFF00123456789ABCDE12366 /* LibraryShelf.swift */; };
 		60282C9CDD5E96E0FA9F558B /* netease.png in Resources */ = {isa = PBXBuildFile; fileRef = 224713EE95F7D0880D5D01FC /* netease.png */; };
 		655F803C59C4D9A90379C72B /* CloudSongURL.swift in Sources */ = {isa = PBXBuildFile; fileRef = 039B318F00611389A23BC364 /* CloudSongURL.swift */; };
 		6BCBBCA5262933B377693CA8 /* MusicService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9C41E163581BC348BF30462 /* MusicService.swift */; };
@@ -136,6 +139,9 @@
 		D17B2ED45E69685F87C2ACB1 /* PlayerLiveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerLiveTests.swift; sourceTree = "<group>"; };
 		D1E8997BF692290E4CABB6DD /* Search.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Search.swift; sourceTree = "<group>"; };
 		D36DFD2E44ADCB851CEF81FF /* Storage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Storage.swift; sourceTree = "<group>"; };
+		FFF00123456789ABCDE12346 /* ListeningCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ListeningCache.swift; sourceTree = "<group>"; };
+		FFF00123456789ABCDE12356 /* AutoMix.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoMix.swift; sourceTree = "<group>"; };
+		FFF00123456789ABCDE12366 /* LibraryShelf.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryShelf.swift; sourceTree = "<group>"; };
 		D38135A8E2522D944429E518 /* Light.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Light.swift; sourceTree = "<group>"; };
 		D578E7775B0CF344305F42D6 /* Downloads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Downloads.swift; sourceTree = "<group>"; };
 		D5BE03441D007CBA32CACCE1 /* MusicStudio.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = MusicStudio.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -201,6 +207,9 @@
 				FC868E1DD4BC89D9877CB79C /* SongViews.swift */,
 				410EF0A7C1A47D90FF4E23E5 /* Stats.swift */,
 				D36DFD2E44ADCB851CEF81FF /* Storage.swift */,
+				FFF00123456789ABCDE12346 /* ListeningCache.swift */,
+				FFF00123456789ABCDE12356 /* AutoMix.swift */,
+				FFF00123456789ABCDE12366 /* LibraryShelf.swift */,
 				9B41F8F8042115B53BF122CD /* StorageRing.swift */,
 				EE8FBECACA216B8065DE4F5A /* StreamDeck.swift */,
 				9A4F9E60FA094ED0A5C07A01 /* Welcome.swift */,
@@ -426,6 +435,9 @@
 				FE9FE3A8E5F5C47AED5F2479 /* SongViews.swift in Sources */,
 				7F9E535DB6F47C33CBC97764 /* Stats.swift in Sources */,
 				5FCCEBC271A256DF0E73D6C2 /* Storage.swift in Sources */,
+				FFF00123456789ABCDE12345 /* ListeningCache.swift in Sources */,
+				FFF00123456789ABCDE12355 /* AutoMix.swift in Sources */,
+				FFF00123456789ABCDE12365 /* LibraryShelf.swift in Sources */,
 				39EED923ED4BFDC8C618DE16 /* StorageRing.swift in Sources */,
 				9F32917E704003AFF1F96998 /* StreamDeck.swift in Sources */,
 				B66AFECF79816B229724A3ED /* Welcome.swift in Sources */,
@@ -599,7 +611,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 16;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Support/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = SoundOne;
@@ -609,7 +621,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.5;
+				MARKETING_VERSION = 0.1.15;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.daming.MusicStudio;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
@@ -640,7 +652,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 6;
+				CURRENT_PROJECT_VERSION = 16;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Support/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = SoundOne;
@@ -650,7 +662,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.5;
+				MARKETING_VERSION = 0.1.15;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.daming.MusicStudio;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;

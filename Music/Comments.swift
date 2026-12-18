@@ -37,11 +37,18 @@ struct ThreadComment: Decodable, Identifiable, Hashable, Sendable {
   var liked: Bool?
   let user: User?
   let beReplied: [Quote]?
-  let showFloorComment: Floor?
+  var showFloorComment: Floor?
   let ipLocation: Place?
   var id: Int64 { commentId }
   var date: Date? { time.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
   var replies: Int { showFloorComment?.replyCount ?? 0 }
+
+  func visibleQuote(under parent: ThreadComment?) -> Quote? {
+    guard let quote = beReplied?.first else { return nil }
+    if let parent, let uid = quote.user?.userId, uid == parent.user?.userId,
+       quote.content == parent.content { return nil }
+    return quote
+  }
 }
 
 struct CommentPage: Sendable {
@@ -131,25 +138,72 @@ struct SongComments: View {
   }
 }
 
+struct CommentFeed {
+  var items: [ThreadComment] = []
+  var total = 0
+  var page = 1
+  var cursor: String?
+  var more = true
+  private var removed = Set<Int64>()
+  private var idle = 0
+
+  mutating func append(_ next: CommentPage, requiresCursor: Bool, parentID: Int64? = nil) {
+    var seen = Set(items.map(\.id)).union(removed)
+    if let parentID { seen.insert(parentID) }
+    let fresh = next.comments.filter { seen.insert($0.id).inserted }
+    items += fresh
+    total = max(total, next.total, items.count)
+    idle = fresh.isEmpty ? idle + 1 : 0
+    let advanced = next.cursor?.isEmpty == false && next.cursor != cursor && next.cursor != "-1"
+    more = next.more && !next.comments.isEmpty && idle < 3 && (!requiresCursor || advanced)
+    cursor = next.cursor
+    page += 1
+  }
+
+  mutating func adjustReplies(_ id: Int64, by delta: Int) {
+    guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+    items[i].showFloorComment = .init(replyCount: max(0, items[i].replies + delta))
+  }
+
+  mutating func posted(_ comment: ThreadComment?, target: Int64?, insert: Bool) {
+    if let target { adjustReplies(target, by: 1) }
+    if let comment, items.contains(where: { $0.id == comment.id }) { return }
+    total += 1
+    if insert, let comment { items.insert(comment, at: 0) }
+  }
+
+  mutating func remove(_ id: Int64) {
+    guard removed.insert(id).inserted else { return }
+    items.removeAll { $0.id == id }
+    total = max(0, total - 1)
+  }
+}
+
 struct CommentsView: View {
   let thread: CommentThread
-  /// The song this thread belongs to, so timestamps in comments can seek it.
   var song: Song? = nil
+  @Environment(CloudConnection.self) private var cloud
+  var body: some View {
+    CommentPanel(thread: thread, song: song).id(thread.key + "-" + (cloud.account?.userID ?? "guest"))
+  }
+}
+
+private struct CommentPanel: View {
+  let thread: CommentThread
+  let song: Song?
+  var parent: ThreadComment? = nil
+  var onReplyChange: (Int, Int64?) -> Void = { _, _ in }
   @Environment(Player.self) private var player
   @Environment(CloudConnection.self) private var cloud
   @State private var sort = CommentSort.hot
-  @State private var comments: [ThreadComment] = []
-  @State private var total = 0
-  @State private var page = 1
-  @State private var cursor: String?
-  @State private var more = true
-  @State private var loading = false
+  @State private var feed = CommentFeed()
   @State private var failure: String?
   @State private var draft = ""
   @State private var replyTo: ThreadComment?
   @State private var sending = false
   @State private var deleting: ThreadComment?
   @State private var generation = 0
+  @State private var replyDelta = 0
   private var me: Int64? { cloud.account.flatMap { Int64($0.userID) } }
 
   private enum Detail: Identifiable {
@@ -166,35 +220,44 @@ struct CommentsView: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      HStack {
-        Text(total > 0 ? "\(total.formatted()) 条评论" : "评论")
-          .font(.subheadline.bold()).accessibilityIdentifier("commentTotal")
-        Spacer(minLength: 8)
-        Picker("排序", selection: $sort) {
-          ForEach(CommentSort.allCases, id: \.self) { Text($0.title).tag($0) }
-        }.pickerStyle(.segmented).frame(maxWidth: 144)
-      }.padding(.horizontal, 16).padding(.vertical, 7)
+      if parent == nil {
+        HStack {
+          Text(feed.total > 0 ? "\(feed.total.formatted()) 条评论" : "评论")
+            .font(.subheadline.bold()).accessibilityIdentifier("commentTotal")
+          Spacer(minLength: 8)
+          Picker("排序", selection: $sort) {
+            ForEach(CommentSort.allCases, id: \.self) { Text($0.title).tag($0) }
+          }.pickerStyle(.segmented).frame(maxWidth: 144)
+        }.padding(.horizontal, 16).padding(.vertical, 7)
+      }
       List {
-        ForEach(comments) { comment in
-          CommentRow(comment: comment, thread: thread, song: song, mine: me != nil && comment.user?.userId == me,
-                     signedIn: cloud.account != nil, reply: { replyTo = comment; composing = true }, delete: { deleting = comment },
-                     liked: { update($0) }, openUser: { detail = .profile($0, $1) },
-                     openReplies: { detail = .replies(comment) })
-            .listRowBackground(Color.clear)
+        if let parent {
+          VStack(alignment: .leading, spacing: 8) {
+            Text("原评论").font(.caption.bold()).foregroundStyle(.secondary)
+            row(parent, original: true)
+            Text("\(max(feed.items.count, parent.replies + replyDelta)) 条回复").font(.headline)
+              .padding(.top, 12).accessibilityIdentifier("floorTotal")
+          }.listRowBackground(Color.clear)
+        }
+        ForEach(feed.items) { comment in
+          row(comment).listRowBackground(Color.clear)
         }
         if let failure {
           VStack(spacing: 8) {
             Label(failure, systemImage: "exclamationmark.circle").font(.footnote)
-            Button("重试") { load() }.buttonStyle(.bordered)
+            Button("重试") { self.failure = nil }.buttonStyle(.bordered)
           }.frame(maxWidth: .infinity).listRowBackground(Color.clear)
-        } else if more {
-          ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear).id(page).onAppear { load() }
-        } else if comments.isEmpty {
-          ContentUnavailableView("暂无评论", systemImage: "text.bubble").listRowBackground(Color.clear)
+        } else if feed.more {
+          ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
+            .task(id: "\(generation)-\(feed.page)") { await load() }
+        } else if feed.items.isEmpty {
+          ContentUnavailableView(parent == nil ? "暂无评论" : "暂无回复", systemImage: "text.bubble")
+            .listRowBackground(Color.clear)
         }
       }
       .listStyle(.plain).scrollContentBackground(.hidden)
       .scrollDismissesKeyboard(.interactively)
+      .id(sort)
       composer
     }
     .sheet(item: $detail) { destination in
@@ -202,7 +265,11 @@ struct CommentsView: View {
         Group {
           switch destination {
           case .profile(let id, let name): UserPage(userID: id, name: name)
-          case .replies(let parent): FloorView(thread: thread, parent: parent)
+          case .replies(let root):
+            CommentPanel(thread: thread, song: song, parent: root) { delta, deletedID in
+              feed.adjustReplies(root.id, by: delta)
+              if let deletedID { feed.remove(deletedID) } else { feed.total += delta }
+            }.navigationTitle("回复").navigationBarTitleDisplayMode(.inline)
           }
         }.toolbar {
           ToolbarItem(placement: .cancellationAction) {
@@ -211,7 +278,7 @@ struct CommentsView: View {
         }
       }.presentationDragIndicator(.visible)
     }
-    .onChange(of: sort) { reset(); load() }
+    .onChange(of: sort) { reset() }
     .confirmationDialog("删除这条评论？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
       Button("删除", role: .destructive) { if let deleting { remove(deleting) } }
     }
@@ -228,70 +295,76 @@ struct CommentsView: View {
           }
         }
         HStack {
-          TextField("写评论…", text: $draft, axis: .vertical).lineLimit(1...4).textFieldStyle(.plain)
+          TextField(parent == nil ? "写评论…" : "回复原评论…", text: $draft, axis: .vertical).lineLimit(1...4).textFieldStyle(.plain)
             .focused($composing).accessibilityIdentifier("commentField")
           Button("发送", systemImage: "paperplane.fill") { send() }.labelStyle(.iconOnly)
             .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || sending)
         }
-      }.padding(.horizontal, 14).padding(.vertical, 10).glassEffect(in: .rect(cornerRadius: 20))
+      }.disabled(sending).padding(.horizontal, 14).padding(.vertical, 10).glassEffect(in: .rect(cornerRadius: 20))
         .padding(.horizontal, 12).padding(.bottom, 6)
     }
   }
 
+  private func row(_ comment: ThreadComment, original: Bool = false) -> some View {
+    CommentRow(comment: comment, thread: thread, song: song,
+               mine: !original && me != nil && comment.user?.userId == me,
+               signedIn: cloud.account != nil, original: original, parent: parent,
+               reply: { if !sending { replyTo = comment; composing = true } },
+               delete: { deleting = comment },
+               liked: { updated in
+                 if let i = feed.items.firstIndex(where: { $0.id == updated.id }) {
+                   feed.items[i].liked = updated.liked
+                   feed.items[i].likedCount = updated.likedCount
+                 }
+               }, openUser: { detail = .profile($0, $1) },
+               openReplies: parent == nil ? { detail = .replies(comment) } : nil)
+  }
+
   private func reset() {
     generation += 1
-    comments = []
-    total = 0
-    page = 1
-    cursor = nil
-    more = true
+    feed = CommentFeed()
     failure = nil
-    loading = false
   }
 
-  private func load() {
-    guard !loading, more else { return }
-    loading = true
-    failure = nil
+  private func load() async {
     let ticket = generation
-    let (sort, page, cursor) = (sort, page, cursor)
-    Task {
-      do {
-        let next = try await player.cloud.service.comments(thread, sort: sort, page: page, cursor: cursor)
-        guard ticket == generation else { return }
-        var seen = Set(comments.map(\.id))
-        let fresh = next.comments.filter { seen.insert($0.id).inserted }
-        comments += fresh
-        total = max(total, next.total)
-        self.page = page + 1
-        self.cursor = next.cursor
-        // Stop rather than spin when the server keeps saying "more" with nothing in it.
-        more = next.more && !fresh.isEmpty
-      } catch {
-        guard ticket == generation else { return }
-        failure = StreamDeck.describe(error)
+    let page = feed.page
+    do {
+      let next: CommentPage
+      if let parent {
+        let result = try await cloud.service.floor(thread, parent: parent.id, before: feed.cursor.flatMap(Int64.init) ?? -1)
+        let time = result.time ?? result.comments.last?.time
+        next = CommentPage(comments: result.comments, total: 0, more: result.more, cursor: time.map(String.init))
+      } else {
+        next = try await cloud.service.comments(thread, sort: sort, page: page, cursor: feed.cursor)
       }
-      if ticket == generation { loading = false }
+      guard !Task.isCancelled, ticket == generation, page == feed.page else { return }
+      feed.append(next, requiresCursor: parent != nil || sort == .new, parentID: parent?.id)
+    } catch {
+      if !Task.isCancelled && ticket == generation { failure = StreamDeck.describe(error) }
     }
-  }
-
-  private func update(_ comment: ThreadComment) {
-    if let i = comments.firstIndex(where: { $0.id == comment.id }) { comments[i] = comment }
   }
 
   private func send() {
     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty else { return }
+    guard !sending, !text.isEmpty, let owner = cloud.account?.userID else { return }
     sending = true
-    let target = replyTo?.id
+    let target = replyTo?.id ?? parent?.id
     Task {
       defer { sending = false }
+      guard cloud.account?.userID == owner else { return }
       do {
         let posted = try await player.cloud.service.postComment(thread, text: text, replyTo: target)
+        guard cloud.account?.userID == owner else { return }
+        composing = false
         draft = ""
         replyTo = nil
-        if let posted, sort == .new { comments.insert(posted, at: 0) }
-        total += 1
+        feed.posted(posted, target: target, insert: parent != nil || sort == .new)
+        if parent != nil {
+          replyDelta += 1
+          onReplyChange(1, nil)
+          if posted == nil { reset() }
+        }
         player.show("评论已发送")
       } catch {
         player.show("评论发送失败：\(StreamDeck.describe(error))")
@@ -300,11 +373,18 @@ struct CommentsView: View {
   }
 
   private func remove(_ comment: ThreadComment) {
+    guard let owner = me, owner == comment.user?.userId else { return }
     Task {
+      guard me == owner else { return }
       do {
         try await player.cloud.service.deleteComment(thread, id: comment.id)
-        comments.removeAll { $0.id == comment.id }
-        total = max(0, total - 1)
+        guard me == owner else { return }
+        feed.remove(comment.id)
+        if replyTo?.id == comment.id { replyTo = nil }
+        if parent != nil {
+          replyDelta -= 1
+          onReplyChange(-1, comment.id)
+        }
       } catch {
         player.show("删除失败：\(StreamDeck.describe(error))")
       }
@@ -318,11 +398,13 @@ private struct CommentRow: View {
   let song: Song?
   let mine: Bool
   let signedIn: Bool
+  let original: Bool
+  let parent: ThreadComment?
   let reply: () -> Void
   let delete: () -> Void
   let liked: (ThreadComment) -> Void
   let openUser: (Int64, String) -> Void
-  let openReplies: () -> Void
+  let openReplies: (() -> Void)?
   @Environment(Player.self) private var player
   @State private var busy = false
   var body: some View {
@@ -335,25 +417,29 @@ private struct CommentRow: View {
             HStack(spacing: 6) {
               if let date = comment.date { Text(date, format: .relative(presentation: .named)) }
               if let place = comment.ipLocation?.location, !place.isEmpty { Text(place) }
-            }.font(.caption2).foregroundStyle(.tertiary)
+            }.font(.caption2).foregroundStyle(.secondary)
           }
           Spacer()
-          Button {
-            toggleLike()
-          } label: {
-            Label("\(comment.likedCount ?? 0)", systemImage: comment.liked == true ? "hand.thumbsup.fill" : "hand.thumbsup")
-              .font(.caption2).foregroundStyle(comment.liked == true ? Color.pink : .secondary)
-          }.buttonStyle(.plain).disabled(!signedIn || busy).accessibilityIdentifier("commentLike")
+          if !original {
+            let likes = Label("\(comment.likedCount ?? 0)", systemImage: comment.liked == true ? "hand.thumbsup.fill" : "hand.thumbsup")
+              .font(.caption).foregroundStyle(comment.liked == true ? Color.pink : .secondary)
+            if signedIn {
+              Button { toggleLike() } label: { likes }
+                .buttonStyle(.plain).disabled(busy).accessibilityIdentifier("commentLike")
+            } else {
+              likes.accessibilityIdentifier("commentLikes")
+            }
+          }
         }
         Text(comment.content ?? "").font(.callout).lineSpacing(3).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-        if let quote = comment.beReplied?.first, let text = quote.content {
+        if let quote = comment.visibleQuote(under: parent), let text = quote.content {
           Text("@\(quote.user?.nickname ?? "网易云用户")：\(text)").font(.caption).foregroundStyle(.secondary)
             .padding(8).frame(maxWidth: .infinity, alignment: .leading)
             .background(.secondary.opacity(0.12), in: .rect(cornerRadius: 8))
         }
-        let stamps = RichLyrics.timestamps(in: comment.content ?? "")
+        let stamps = Array(Set(RichLyrics.timestamps(in: comment.content ?? ""))).sorted()
         if let song, !stamps.isEmpty {
-          HStack {
+          LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), alignment: .leading)]) {
             ForEach(stamps.prefix(3), id: \.self) { t in
               Button(String(format: "跳到 %d:%02d", Int(t) / 60, Int(t) % 60), systemImage: "play.circle") {
                 if player.current == song { player.seek(t) } else { player.show("先播放这首歌，再跳到评论提到的时间") }
@@ -362,16 +448,18 @@ private struct CommentRow: View {
           }
         }
         HStack(spacing: 14) {
-          if comment.replies > 0 {
+          if let openReplies, comment.replies > 0 {
             Button(action: openReplies) {
               Text("\(comment.replies) 条回复").font(.caption.bold()).foregroundStyle(.pink)
-            }.buttonStyle(.plain)
+            }.buttonStyle(.plain).accessibilityIdentifier("openReplies")
           }
           if signedIn { Button("回复", action: reply).font(.caption).foregroundStyle(.secondary).buttonStyle(.plain) }
           if mine { Button("删除", role: .destructive, action: delete).font(.caption).buttonStyle(.plain) }
         }
       }.frame(maxWidth: .infinity, alignment: .leading)
-    }.padding(.vertical, 6).accessibilityIdentifier("comment")
+    }.padding(.vertical, 6)
+      .alignmentGuide(.listRowSeparatorLeading) { _ in 44 }
+      .accessibilityElement(children: .contain).accessibilityIdentifier("comment")
   }
 
   @ViewBuilder private var avatar: some View {
@@ -387,6 +475,7 @@ private struct CommentRow: View {
 
   /// Optimistic; a failure puts the count back and says why.
   private func toggleLike() {
+    guard let owner = player.cloud.account?.userID else { return }
     let before = comment
     var after = comment
     let now = !(comment.liked ?? false)
@@ -396,58 +485,12 @@ private struct CommentRow: View {
     busy = true
     Task {
       defer { busy = false }
+      guard player.cloud.account?.userID == owner else { return }
       do {
         try await player.cloud.service.likeComment(thread, id: comment.id, like: now)
       } catch {
         liked(before)
         player.show("点赞失败：\(StreamDeck.describe(error))")
-      }
-    }
-  }
-}
-
-private struct FloorView: View {
-  let thread: CommentThread
-  let parent: ThreadComment
-  @Environment(Player.self) private var player
-  @State private var replies: [ThreadComment] = []
-  @State private var time: Int64 = -1
-  @State private var more = true
-  @State private var failure: String?
-  @State private var loading = false
-  var body: some View {
-    List {
-      Section("原评论") { Text(parent.content ?? "").font(.subheadline) }
-      Section("\(parent.replies) 条回复") {
-        ForEach(replies) { r in
-          VStack(alignment: .leading, spacing: 3) {
-            Text(r.user?.nickname ?? "网易云用户").font(.caption.bold()).foregroundStyle(.secondary)
-            Text(r.content ?? "").font(.subheadline)
-            if let date = r.date { Text(date, format: .relative(presentation: .named)).font(.caption2).foregroundStyle(.tertiary) }
-          }
-        }
-        if let failure {
-          Button("加载失败：\(failure)，轻点重试") { self.failure = nil; load() }.font(.footnote)
-        } else if more {
-          ProgressView().frame(maxWidth: .infinity).onAppear { load() }
-        }
-      }
-    }.navigationTitle("回复").navigationBarTitleDisplayMode(.inline)
-  }
-  private func load() {
-    guard !loading, more else { return }
-    loading = true
-    Task {
-      defer { loading = false }
-      do {
-        let page = try await player.cloud.service.floor(thread, parent: parent.id, before: time)
-        var seen = Set(replies.map(\.id))
-        let fresh = page.comments.filter { seen.insert($0.id).inserted }
-        replies += fresh
-        time = page.time ?? replies.last?.time ?? time
-        more = page.more && !fresh.isEmpty
-      } catch {
-        failure = StreamDeck.describe(error)
       }
     }
   }

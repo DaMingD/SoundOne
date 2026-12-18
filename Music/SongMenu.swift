@@ -42,7 +42,7 @@ private struct SongActions: ViewModifier {
           case .addToList: AddToPlaylist(songs: [song])
           case .info: SongInfo(song: song)
           case .comments:
-            SongComments(song: song).padding(.horizontal, 16).navigationTitle("评论")
+            SongComments(song: song).navigationTitle("评论")
               .navigationBarTitleDisplayMode(.inline)
           case .quality: SongQuality(song: song)
           case .artist(let artist): CloudArtistView(artist: artist)
@@ -67,7 +67,9 @@ private struct SongActions: ViewModifier {
       Button("开启相似漫游", systemImage: "dot.radiowaves.left.and.right") { player.roamSimilar(to: song) }
       DownloadMenuItem(songs: [song])
       if DownloadCenter.shared.isDownloaded(song), let id = track?.id.rawID {
-        Button("删除下载", systemImage: "trash", role: .destructive) { DownloadCenter.shared.delete([id]) }
+        Button("删除下载", systemImage: "trash", role: .destructive) {
+          if DownloadCenter.shared.delete([id]) > 0 { player.show("未能删除下载，请重试") }
+        }
       }
       if cloud.account != nil {
         Button("从这首开启心动模式", systemImage: "heart.circle") { player.heartMode(from: song) }

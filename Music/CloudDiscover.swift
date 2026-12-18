@@ -84,15 +84,15 @@ extension CloudService {
     ).playlists ?? []
   }
 
-  func hotArtists(limit: Int = 30) async throws -> [CloudArtist] {
+  func hotArtists(offset: Int = 0, limit: Int = 30) async throws -> [CloudArtist] {
     struct Reply: Decodable { let artists: [CloudArtist]? }
-    return try await fetch(Reply.self, "/api/artist/top", ["limit": limit, "offset": 0, "total": true]).artists ?? []
+    return try await fetch(Reply.self, "/api/artist/top", ["limit": limit, "offset": offset, "total": true]).artists ?? []
   }
 
-  func newAlbumPage(offset: Int, limit: Int = 30) async throws -> [CloudAlbum] {
+  func newAlbumPage(offset: Int, area: String = "ALL", limit: Int = 30) async throws -> [CloudAlbum] {
     struct Reply: Decodable { let albums: [CloudAlbum]? }
     return try await fetch(
-      Reply.self, "/api/album/new", ["limit": limit, "offset": offset, "total": true, "area": "ALL"]
+      Reply.self, "/api/album/new", ["limit": limit, "offset": offset, "total": true, "area": area]
     ).albums ?? []
   }
 }

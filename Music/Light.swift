@@ -123,6 +123,7 @@ struct PlaybackBar: View {
   let title: String
   let fraction: Double
   var knob = false
+  var cancel: (() -> Void)? = nil
   let update: (Double, Bool) -> Void
   @GestureState private var dragging = false
   private var value: Double { min(max(fraction, 0), 1) }
@@ -150,6 +151,7 @@ struct PlaybackBar: View {
             .onChanged { update(min(max($0.location.x / width, 0), 1), false) }
             .onEnded { update(min(max($0.location.x / width, 0), 1), true) })
     }.frame(height: 38)
+      .onChange(of: dragging) { if !dragging { cancel?() } }
       .sensoryFeedback(.impact(weight: .light), trigger: dragging) { _, pressed in pressed }
       .accessibilityElement().accessibilityLabel(title).accessibilityValue("\(Int(value*100))%")
       .accessibilityAdjustableAction { direction in

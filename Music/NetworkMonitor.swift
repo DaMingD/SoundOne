@@ -13,6 +13,7 @@ import Observation
   }
   private(set) var link: Link = .unknown
   /// Fired once per real reconnect or interface change, never on the first online sample.
+  @ObservationIgnored var onCostChange: (() -> Void)?
   @ObservationIgnored var onRestore: (() -> Void)?
   @ObservationIgnored private let monitor = NWPathMonitor()
 
@@ -31,10 +32,12 @@ import Observation
 
   func update(_ next: Link, expensive: Bool = false, constrained: Bool = false) {
     let back = next != .offline && next != .unknown && link != .unknown && link != next
+    let costChanged = expensive != self.expensive || constrained != self.constrained || connected != (next != .offline)
     link = next
     connected = next != .offline
     self.expensive = expensive
     self.constrained = constrained
+    if costChanged { onCostChange?() }
     if back { onRestore?() }
   }
 }

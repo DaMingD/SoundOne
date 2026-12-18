@@ -1,10 +1,12 @@
 import SwiftUI
 
 enum StoragePart: Int, CaseIterable, Identifiable {
-  case covers, info, downloads
+  case covers, info, downloads, audio, lyrics
   var id: Int { rawValue }
   var label: String {
     switch self {
+    case .audio: "播放缓存"
+    case .lyrics: "歌词缓存"
     case .covers: "封面缓存"
     case .info: "歌曲信息"
     case .downloads: "已下载歌曲"
@@ -12,6 +14,8 @@ enum StoragePart: Int, CaseIterable, Identifiable {
   }
   var colors: [Color] {
     switch self {
+    case .audio: [.cyan, .blue]
+    case .lyrics: [.yellow, .orange]
     case .covers:
       [Color(red: 0.68, green: 0.46, blue: 1), Color(red: 0.35, green: 0.29, blue: 0.97)]
     case .info:

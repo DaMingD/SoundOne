@@ -69,7 +69,6 @@ struct RichLyrics: Codable, Equatable, Sendable {
     let truncated = lastWordEnd + 15 < (plain.last?.0 ?? 0)
       && (words.count * 2 < plain.count || plain.filter { $0.0 > lastWordEnd + 1 }.count >= 3)
     if words.isEmpty || truncated {
-      credits = plainCredits
       base = plain.map { LyricLine(time: $0.0, text: $0.1) }
     } else {
       base = words
@@ -79,13 +78,17 @@ struct RichLyrics: Codable, Equatable, Sendable {
       if !credits.contains(credit) { credits.append(credit) }
       base.removeFirst()
     }
+    // The plain lyric can carry credits missing from the word-timed version.
+    for (_, text) in plain {
+      guard let entry = credit(from: text) else { break }
+      plainCredits.append(entry)
+    }
+    for entry in plainCredits where !credits.contains(entry) { credits.append(entry) }
     var ignored = [LyricCredit]()
     let trans = parseLRC(translation ?? "", credits: &ignored)
     let roma = parseLRC(romaji ?? "", credits: &ignored)
-    for i in base.indices {
-      base[i].translation = match(base[i].time, in: trans)
-      base[i].romaji = match(base[i].time, in: roma)
-    }
+    align(trans, with: &base, field: \.translation)
+    align(roma, with: &base, field: \.romaji)
     result.lines = base
     result.credits = credits
     let text = base.map(\.text).joined()
@@ -93,11 +96,23 @@ struct RichLyrics: Codable, Equatable, Sendable {
     return result
   }
 
-  /// A translation line belongs to the lyric line that starts at (nearly) the same moment.
-  private static func match(_ time: Double, in rows: [(Double, String)]) -> String? {
-    guard let best = rows.min(by: { abs($0.0 - time) < abs($1.0 - time) }), abs(best.0 - time) < 0.6 else { return nil }
-    let text = best.1.trimmingCharacters(in: .whitespaces)
-    return text.isEmpty || text == "//" ? nil : text
+  /// Both sequences are ordered. Assign each subtitle once, to its nearest cue.
+  private static func align(_ rows: [(Double, String)], with lines: inout [LyricLine],
+                            field: WritableKeyPath<LyricLine, String?>) {
+    guard !lines.isEmpty else { return }
+    var index = 0
+    var best = 0.6
+    for (time, text) in rows where !text.isEmpty && text != "//" {
+      while index + 1 < lines.count && abs(lines[index + 1].time - time) <= abs(lines[index].time - time) {
+        index += 1
+        best = 0.6
+      }
+      let distance = abs(lines[index].time - time)
+      if distance < best {
+        lines[index][keyPath: field] = text
+        best = distance
+      }
+    }
   }
 
   static func credit(from text: String) -> LyricCredit? {
@@ -148,7 +163,7 @@ struct RichLyrics: Codable, Equatable, Sendable {
   static func parseYRC(_ text: String, credits: inout [LyricCredit]) -> [LyricLine] {
     var lines = [LyricLine]()
     let head = /^\[(\d+),(\d+)\]/
-    let word = /\((\d+),(\d+),\d+\)([^(]*)/
+    let word = /\((\d+),(\d+),\d+\)(.*?)(?=\(\d+,\d+,\d+\)|$)/
     for raw in text.components(separatedBy: .newlines) {
       let line = raw.trimmingCharacters(in: .whitespaces)
       if let c = jsonCredit(line) {
@@ -163,14 +178,25 @@ struct RichLyrics: Codable, Equatable, Sendable {
         LyricWord(start: (Double($0.output.1) ?? 0) / 1000, duration: (Double($0.output.2) ?? 0) / 1000,
                   text: String($0.output.3))
       }.filter { !$0.text.isEmpty }
-      let body = timed.map(\.text).joined().trimmingCharacters(in: .whitespaces)
+      let joined = timed.map(\.text).joined()
+      let body = joined.trimmingCharacters(in: .whitespaces)
       if timed.isEmpty {
         let plain = rest.trimmingCharacters(in: .whitespaces)
         if !plain.isEmpty { lines.append(LyricLine(time: start, end: start + length, text: plain)) }
         continue
       }
       guard !body.isEmpty else { continue }
-      lines.append(LyricLine(time: start, end: start + length, text: body, words: timed))
+      // Trim display padding without losing interior English word separators.
+      var skip = joined.prefix(while: { $0.isWhitespace }).count
+      var remaining = body.count
+      let aligned = timed.compactMap { word -> LyricWord? in
+        let visible = String(word.text.dropFirst(skip).prefix(remaining))
+        skip = max(0, skip - word.text.count)
+        remaining -= visible.count
+        guard !visible.isEmpty else { return nil }
+        return LyricWord(start: word.start, duration: word.duration, text: visible)
+      }
+      lines.append(LyricLine(time: start, end: start + length, text: body, words: aligned))
     }
     return lines.sorted { $0.time < $1.time }
   }
@@ -194,10 +220,14 @@ struct RichLyrics: Codable, Equatable, Sendable {
 /// Personal lyric display settings.
 enum LyricSettings {
   static let offsetKey = "lyrics.offset"
+  static let airPlayKey = "lyrics.airPlayCorrection"
+  static let bluetoothKey = "lyrics.bluetoothCorrection"
   static let translationKey = "lyrics.translation"
   static let romajiKey = "lyrics.romaji"
   static let scaleKey = "lyrics.scale"
-  static var offset: Double { UserDefaults.musicPreferences.double(forKey: offsetKey) }
+  static func offset(bluetooth: Bool, airPlay: Bool = false, prefs: UserDefaults = .musicPreferences) -> Double {
+    prefs.double(forKey: offsetKey) + (bluetooth ? prefs.double(forKey: bluetoothKey) : airPlay ? prefs.double(forKey: airPlayKey) : 0)
+  }
   static var showsTranslation: Bool { UserDefaults.musicPreferences.object(forKey: translationKey) as? Bool ?? true }
   static var showsRomaji: Bool { UserDefaults.musicPreferences.bool(forKey: romajiKey) }
   static var scale: Double {
@@ -207,6 +237,22 @@ enum LyricSettings {
 }
 
 extension CloudService {
+  func cachedLyrics(for id: TrackID, owner: String) async throws -> RichLyrics {
+    let cache = ListeningCache.shared
+    let version = await cache.version(owner, .lyrics)
+    if ListeningCache.enabled(ListeningCache.lyricsKey),
+       let data = await cache.read(owner, .lyrics, key: id.rawID),
+       let saved = try? JSONDecoder().decode(RichLyrics.self, from: data) {
+      return saved
+    }
+    try Task.checkCancellation()
+    let lyric = try await richLyrics(for: id)
+    if !lyric.lines.isEmpty, let data = try? JSONEncoder().encode(lyric) {
+      await cache.store(data, owner, .lyrics, key: id.rawID, version: version)
+    }
+    return lyric
+  }
+
   /// Lyrics with word timing, translation, romaji and credits.
   func richLyrics(for id: TrackID) async throws -> RichLyrics {
     struct Reply: Decodable {
@@ -234,6 +280,9 @@ extension CloudService {
 }
 
 struct LyricSettingsView: View {
+  @Environment(Player.self) private var player
+  @AppStorage(LyricSettings.airPlayKey, store: .musicPreferences) private var airPlay = 0.0
+  @AppStorage(LyricSettings.bluetoothKey, store: .musicPreferences) private var bluetooth = 0.0
   let rich: RichLyrics?
   @AppStorage(LyricSettings.translationKey, store: .musicPreferences) private var translation = true
   @AppStorage(LyricSettings.romajiKey, store: .musicPreferences) private var romaji = false
@@ -254,12 +303,37 @@ struct LyricSettingsView: View {
         } maximumValueLabel: { Image(systemName: "textformat.size.larger") }
       }
       Section {
-        Stepper(value: $offset, in: -5...5, step: 0.05) {
-          LabeledContent("歌词偏移", value: offset == 0 ? "0 秒" : String(format: "%+.2f 秒", offset))
+        Stepper(value: Binding(get: { player.songOffset }, set: { player.calibrateSong($0) }),
+                in: -5...5, step: 0.05) {
+          LabeledContent("仅此曲", value: String(format: "%+.2f 秒", player.songOffset))
         }
-        if offset != 0 { Button("恢复默认") { offset = 0 } }
+        if player.songOffset != 0 {
+          Button("清除此曲校准") { player.calibrateSong(0) }
+        }
+      } header: {
+        Text(player.current.title).lineLimit(1)
       } footer: {
-        Text("歌词比声音慢时调大，快时调小。点击歌词也会按这个偏移量跳转。")
+        Text("当前合计偏移 " + String(format: "%+.2f 秒", player.lyricOffset))
+      }
+      Section {
+        Stepper(value: $offset, in: -5...5, step: 0.05) {
+          LabeledContent("全局偏移", value: offset == 0 ? "0 秒" : String(format: "%+.2f 秒", offset))
+        }
+        if player.bluetoothOutput || bluetooth != 0 {
+          Stepper(value: $bluetooth, in: -1...1, step: 0.05) {
+            LabeledContent("蓝牙额外偏移", value: String(format: "%+.2f 秒", bluetooth))
+          }
+        }
+        if player.audioOutput == .airplay || airPlay != 0 {
+          Stepper(value: $airPlay, in: -5...5, step: 0.05) {
+            LabeledContent("AirPlay 额外偏移", value: String(format: "%+.2f 秒", airPlay))
+          }
+        }
+        if offset != 0 || bluetooth != 0 || airPlay != 0 {
+          Button("重置全局与设备偏移") { offset = 0; bluetooth = 0; airPlay = 0 }
+        }
+      } footer: {
+        Text("歌词比声音慢时调大，快时调小。点击歌词也会按这个偏移量跳转。蓝牙和 AirPlay 的额外偏移仅在使用对应输出时生效。")
       }
       if let rich, !rich.credits.isEmpty || rich.lyricBy != nil {
         Section("制作信息") {
@@ -286,18 +360,47 @@ struct LyricSettingsView: View {
 /// Lyricist, composer and arranger, as NetEase lists them in the lyric.
 struct SongCredits: View {
   let song: Song
+  var showStatus = false
   @Environment(Player.self) private var player
-  @State private var credits: [LyricCredit] = []
+  @State private var credits: [LyricCredit]?
+  @State private var failure: String?
+  @State private var retry = 0
   var body: some View {
     Group {
-      if !credits.isEmpty {
+      if let credits, !credits.isEmpty {
         Section("制作信息") {
-          ForEach(credits.indices, id: \.self) { i in LabeledContent(credits[i].role, value: credits[i].names) }
+          ForEach(credits.indices, id: \.self) { i in
+            LabeledContent(credits[i].role, value: credits[i].names).textSelection(.enabled)
+          }
+        }
+      } else if showStatus {
+        if let failure {
+          Button("读取失败，轻点重试") { retry += 1 }
+          Text(failure).font(.footnote).foregroundStyle(.secondary)
+        } else if credits != nil {
+          Text("这首歌暂无制作署名").foregroundStyle(.secondary)
+        } else {
+          ProgressView("正在读取署名")
         }
       }
-    }.task {
-      guard let id = song.remote?.id else { return }
-      if let lyric = try? await player.cloud.service.richLyrics(for: id) { credits = lyric.credits }
+    }.task(id: retry) {
+      failure = nil
+      guard let id = song.remote?.id else { credits = []; return }
+      if let local = DownloadCenter.shared.record(for: id)?.lyrics {
+        credits = local.credits
+        return
+      }
+      if player.current == song, let current = player.richLyrics {
+        credits = current.credits
+        return
+      }
+      do {
+        let lyric = try await player.cloud.service.cachedLyrics(for: id, owner: DownloadCenter.shared.owner)
+        try Task.checkCancellation()
+        credits = lyric.credits
+      } catch {
+        if !Task.isCancelled { failure = StreamDeck.describe(error) }
+      }
     }
   }
 }

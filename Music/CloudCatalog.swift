@@ -153,7 +153,7 @@ extension CloudService {
       return m
     } ?? t }
     return AlbumInfo(
-      album: album, tracks: merged, saved: dynamic?.isSub, savedCount: dynamic?.subCount,
+      album: album, tracks: AlbumDisc.ordered(merged), saved: dynamic?.isSub, savedCount: dynamic?.subCount,
       commentCount: dynamic?.commentCount)
   }
 
@@ -174,6 +174,7 @@ extension CloudService {
   }
 
   struct SearchPage: Sendable {
+    var unavailable: [String] = []
     var songs: [MusicTrack] = []
     var lyrics: [LyricHit] = []
     var albums: [CloudAlbum] = []

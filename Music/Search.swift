@@ -1,5 +1,70 @@
 import SwiftUI
 
+@MainActor @Observable final class SearchResults {
+  struct Request: Equatable {
+    let term: String
+    let category: String
+    let owner: String?
+    let retry: Int
+  }
+  private(set) var request: Request?
+  private(set) var songs = [Song]()
+  private(set) var lossless = [Song]()
+  private(set) var lyricSongs = [Song]()
+  private(set) var page: CloudService.SearchPage? {
+    didSet {
+      let tracks = page?.songs ?? []
+      songs = OnlineCatalog.shared.songs(for: tracks)
+      let qualityIDs = Set(tracks.filter {
+        QualityPolicy.rank($0.maxLevel ?? "") >= QualityPolicy.rank("lossless")
+      }.map(\.id))
+      lossless = songs.filter { $0.remote.map { qualityIDs.contains($0.id) } ?? false }
+      lyricSongs = OnlineCatalog.shared.songs(for: page?.lyrics.map(\.track) ?? [])
+    }
+  }
+  private(set) var failure: String?
+  private(set) var loadingMore = false
+  private(set) var moreFailure: String?
+  private var generation = 0
+
+  func load(_ input: Request, fetch: () async throws -> CloudService.SearchPage) async {
+    if request == input, page != nil { return }
+    generation += 1
+    let token = generation
+    request = input
+    page = nil
+    failure = nil
+    loadingMore = false
+    moreFailure = nil
+    guard !input.term.isEmpty else { return }
+    do {
+      let value = try await fetch()
+      guard token == generation, !Task.isCancelled else { return }
+      page = value
+    } catch {
+      guard token == generation, !Task.isCancelled else { return }
+      failure = StreamDeck.describe(error)
+    }
+  }
+
+  func append(_ input: Request, fetch: (Int) async throws -> CloudService.SearchPage) async {
+    guard request == input, var current = page, current.more, !loadingMore else { return }
+    let token = generation
+    loadingMore = true
+    moreFailure = nil
+    defer { if generation == token { loadingMore = false } }
+    do {
+      let next = try await fetch(current.cursor)
+      guard token == generation, !Task.isCancelled else { return }
+      CloudService.merge(&current, next)
+      page = current
+    } catch {
+      guard token == generation, !Task.isCancelled else { return }
+      moreFailure = StreamDeck.describe(error)
+    }
+  }
+}
+
 /// Search over NetEase: hot searches, live suggestions and results by kind.
 struct MusicSearch: View {
   @Environment(Player.self) private var player
@@ -9,9 +74,29 @@ struct MusicSearch: View {
   @State private var category = "综合"
   @State private var hints: [String] = []
   @State private var hot: [String] = []
-  @State private var result: CloudService.SearchPage?
-  @State private var failure: String?
-  @State private var loadingMore = false
+  @State private var loadingHot = false
+  @State private var hotFailed = false
+
+  private func loadHot() async {
+    guard hot.isEmpty, !loadingHot else { return }
+    loadingHot = true
+    defer { loadingHot = false }
+    do {
+      let terms = try await player.cloud.service.hotSearches()
+      guard !Task.isCancelled else { return }
+      var seen = Set<String>()
+      hot = terms.filter { !$0.isEmpty && seen.insert($0).inserted }
+      hotFailed = false
+    } catch {
+      if !Task.isCancelled { hotFailed = true }
+    }
+  }
+
+  @State private var resultsState = SearchResults()
+  @State private var retry = 0
+  private var input: SearchResults.Request {
+    .init(term: key, category: category, owner: player.cloud.account?.userID, retry: retry)
+  }
   @State private var hqOnly = false
   @FocusState private var focused: Bool
   private let categories = ["综合", "歌曲", "歌词", "艺人", "专辑", "歌单", "MV", "用户", "播客"]
@@ -49,54 +134,61 @@ struct MusicSearch: View {
     async let albums = try? service.searchPage(term, .albums, offset: 0, limit: 12)
     async let lists = try? service.searchPage(term, .lists, offset: 0, limit: 12)
     async let mvs = try? service.searchPage(term, .mvs, offset: 0, limit: 6)
-    var all = try await songs
-    all.artists = await artists?.artists ?? []
-    all.albums = await albums?.albums ?? []
-    all.lists = await lists?.lists ?? []
-    all.mvs = await mvs?.mvs ?? []
+    var all = CloudService.SearchPage()
+    var songError: Error?
+    do { all = try await songs } catch {
+      songError = error
+      all.unavailable.append("歌曲")
+    }
+    if let value = await artists { all.artists = value.artists } else { all.unavailable.append("艺人") }
+    if let value = await albums { all.albums = value.albums } else { all.unavailable.append("专辑") }
+    if let value = await lists { all.lists = value.lists } else { all.unavailable.append("歌单") }
+    if let value = await mvs { all.mvs = value.mvs } else { all.unavailable.append("MV") }
+    if all.count == 0, let songError { throw songError }
     return all
   }
 
-  /// Appends the next page of the selected kind.
   private func loadMore() async {
-    guard let kind = type(category), let current = result, current.more, !loadingMore else { return }
-    loadingMore = true
-    defer { loadingMore = false }
-    let (term, scope) = (key, category)
-    do {
-      let next = try await player.cloud.service.searchPage(term, kind, offset: current.cursor)
-      // The query or the tab changed while this page was loading: drop it.
-      guard term == key, scope == category, var latest = result else { return }
-      CloudService.merge(&latest, next)
-      result = latest
-    } catch {
-      guard term == key, scope == category else { return }
-      player.show("加载更多失败：" + StreamDeck.describe(error))
+    let request = input
+    guard let kind = type(request.category) else { return }
+    await resultsState.append(request) { offset in
+      try await player.cloud.service.searchPage(request.term, kind, offset: offset)
     }
   }
 
   var body: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 19) {
-        VStack(alignment: .leading, spacing: 12) {
-          Text("搜索").font(.largeTitle.bold())
-          HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("歌曲、艺人、专辑或歌单", text: $query).focused($focused).autocorrectionDisabled()
-              .submitLabel(.search).onSubmit { commit() }.accessibilityIdentifier("searchInput")
-            if !query.isEmpty {
-              Button {
-                choose("")
-                focused = true
-              } label: {
-                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-              }.accessibilityLabel("清除")
+      LazyVStack(alignment: .leading, spacing: 19) {
+        VStack(spacing: 14) {
+          PageHeader(title: "搜索") {
+            if focused {
+              Button("取消") { focused = false }.font(.subheadline.weight(.semibold))
+                .foregroundStyle(.pink).frame(minWidth: 44, minHeight: 44)
             }
-          }.padding(.horizontal, 12).frame(height: 42).background(Layout.panel, in: Capsule())
-        }.padding(.horizontal, 20)
+          }
+          CatalogField(prompt: "歌曲、艺人、专辑或歌单", identifier: "searchInput", query: $query,
+                       focus: $focused, clear: { category = "综合" }, submit: commit)
+        }
         if key.isEmpty {
           if !player.activity.searches.isEmpty { history }
-          if !hot.isEmpty { hotList }
+          NavigationLink {
+            PlaylistSquare()
+          } label: {
+            HStack(spacing: 12) {
+              Image(systemName: "square.grid.2x2.fill").foregroundStyle(.pink)
+              Text("歌单广场").font(.headline)
+              Spacer()
+              Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.secondary)
+            }.padding(.horizontal, 16).frame(minHeight: 54)
+              .background(.pink.opacity(0.09), in: .rect(cornerRadius: 16))
+          }.buttonStyle(.plain).padding(.horizontal, Layout.margin)
+          if !hot.isEmpty {
+            hotList
+          } else if hotFailed {
+            RetryBanner(message: "热门搜索加载失败") { await loadHot() }.padding(.horizontal, Layout.margin)
+          } else if loadingHot {
+            CatalogLoading(title: "正在加载热门搜索")
+          }
         } else {
           if focused && !hints.isEmpty { hintChips }
           ScrollView(.horizontal) {
@@ -108,30 +200,33 @@ struct MusicSearch: View {
                 } label: {
                   Text(cat).font(.subheadline.bold()).padding(.horizontal, 15).frame(height: 34)
                     .foregroundStyle(category == cat ? Color.white : .primary)
-                    .background(category == cat ? Color.pink : Layout.panel, in: Capsule())
+                    .background(category == cat ? Color(red: 0.79, green: 0.07, blue: 0.29) : Layout.panel, in: Capsule())
+                    .frame(minHeight: 44).contentShape(Rectangle())
+                    .accessibilityAddTraits(category == cat ? .isSelected : [])
                 }.buttonStyle(.plain).accessibilityIdentifier("scope-\(cat)")
               }
             }.padding(.horizontal, 20)
           }.scrollIndicators(.hidden)
           results
         }
-      }.padding(.vertical, 14)
+      }.padding(.top, 14).padding(.bottom, 28)
     }.scrollDismissesKeyboard(.immediately).toolbar(.hidden, for: .navigationBar)
       .environment(\.queueSource, key.isEmpty ? "搜索" : "搜索 · " + key)
-      .task { if hot.isEmpty { hot = (try? await player.cloud.service.hotSearches()) ?? [] } }
-      .task(id: key) {
+      .task { await loadHot() }
+      .task(id: focused ? key : "") {
         hints = []
-        guard !key.isEmpty else { return }
+        let term = key
+        guard focused, !term.isEmpty else { return }
         do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-        hints = Array(((try? await player.cloud.service.suggestions(key)) ?? []).prefix(6))
+        let values = (try? await player.cloud.service.suggestions(term)) ?? []
+        guard !Task.isCancelled, term == key, focused else { return }
+        hints = Array(values.prefix(6))
       }
-      .task(id: key + "|" + category) {
-        result = nil
-        failure = nil
-        guard !key.isEmpty else { return }
-        do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-        do { result = try await search(key, category) } catch {
-          if !Task.isCancelled { failure = StreamDeck.describe(error) }
+      .task(id: input) {
+        let request = input
+        await resultsState.load(request) {
+          try await Task.sleep(for: .milliseconds(350))
+          return try await search(request.term, request.category)
         }
       }
   }
@@ -209,17 +304,23 @@ struct MusicSearch: View {
   }
 
   @ViewBuilder private var results: some View {
-    if let failure {
+    if input != resultsState.request {
+      CatalogLoading(title: "正在搜索")
+    } else if let failure = resultsState.failure {
       ContentUnavailableView {
         Label("搜索失败", systemImage: "wifi.exclamationmark")
       } description: {
         Text(failure)
+      } actions: {
+        Button("重试") { retry += 1 }
       }.frame(maxWidth: .infinity).padding(.top, 40)
-    } else if let result {
-      let filtered = hqOnly
-        ? result.songs.filter { QualityPolicy.rank($0.maxLevel ?? "") >= QualityPolicy.rank("lossless") } : result.songs
-      let songs = OnlineCatalog.shared.songs(for: filtered)
-      if result.count == 0 {
+    } else if let result = resultsState.page {
+      let songs = hqOnly ? resultsState.lossless : resultsState.songs
+      if !result.unavailable.isEmpty {
+        RetryBanner(message: result.unavailable.joined(separator: "、") + "暂未加载") {
+          retry += 1
+        }.padding(.horizontal, Layout.margin)
+      } else if result.count == 0 {
         ContentUnavailableView.search(text: key).padding(.top, 40)
       }
       if shows("艺人") && !result.artists.isEmpty {
@@ -260,17 +361,19 @@ struct MusicSearch: View {
               .buttonStyle(.bordered).controlSize(.small).tint(.orange).accessibilityIdentifier("hqOnly")
           }
           if songs.isEmpty { Text("当前结果中没有无损或 Hi-Res 歌曲").font(.footnote).foregroundStyle(.secondary) }
+          if songs.count > 1 { PlayAllBar(songs: songs, playTitle: "播放全部").simultaneousGesture(TapGesture().onEnded { commit() }) }
           SongList(songs: songs).simultaneousGesture(TapGesture().onEnded { commit() })
         }.padding(.horizontal, 20)
       }
       if category == "歌词" {
         VStack(alignment: .leading, spacing: 14) {
-          ForEach(result.lyrics) { hit in
-            let song = OnlineCatalog.shared.song(for: hit.track)
-            if let song {
-              VStack(alignment: .leading, spacing: 4) {
-                SongRow(song: song, queue: [song])
-                ForEach(hit.lines, id: \.self) { line in
+          let matches = resultsState.lyricSongs
+          let lines = Dictionary(result.lyrics.map { ($0.id, $0.lines) }, uniquingKeysWith: { first, _ in first })
+          ForEach(matches) { song in
+            VStack(alignment: .leading, spacing: 4) {
+              SongRow(song: song, queue: matches).simultaneousGesture(TapGesture().onEnded { commit() })
+              if let id = song.remote?.id {
+                ForEach(Array((lines[id] ?? []).enumerated()), id: \.offset) { _, line in
                   SearchHit(value: line, query: key).font(.footnote).foregroundStyle(.secondary).padding(.leading, 64)
                 }
               }
@@ -304,16 +407,21 @@ struct MusicSearch: View {
         VStack(spacing: 4) { ForEach(result.radios) { RadioRow(radio: $0) } }.padding(.horizontal, 20)
       }
       if type(category) != nil && result.count > 0 && result.more {
-        Button(loadingMore ? "正在加载…" : "加载更多") { Task { await loadMore() } }
-          .disabled(loadingMore).frame(maxWidth: .infinity).padding(.vertical, 8)
+        if let error = resultsState.moreFailure {
+          Text(error).font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 20)
+        }
+        Button(resultsState.loadingMore ? "正在加载…" : resultsState.moreFailure == nil ? "加载更多" : "重试加载") { Task { await loadMore() } }
+          .disabled(resultsState.loadingMore).frame(maxWidth: .infinity).padding(.vertical, 8)
           .accessibilityIdentifier("searchMore")
-          .onAppear { Task { await loadMore() } }
+          .task(id: result.cursor) {
+            if resultsState.moreFailure == nil && result.idlePages == 0 && (!hqOnly || category != "歌曲") { await loadMore() }
+          }
       }
       if let total = result.total, type(category) != nil {
         Text("共 \(total) 条结果").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
       }
     } else {
-      ProgressView().frame(maxWidth: .infinity).padding(.top, 40)
+      CatalogLoading(title: "正在搜索")
     }
   }
 

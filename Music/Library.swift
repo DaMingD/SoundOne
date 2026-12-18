@@ -2,10 +2,11 @@ import SwiftUI
 
 /// Sections of 资料库 the listener can show, hide and reorder.
 enum LibraryRow: String, CaseIterable, Identifiable {
-  case liked, albums, artists, downloads, cloudDisk, mvs, podcasts, recent
+  case liked, allSongs, albums, artists, downloads, cloudDisk, mvs, podcasts, recent, queue
   var id: String { rawValue }
   var title: String {
     switch self {
+    case .allSongs: "全部歌曲"
     case .liked: "我喜欢的音乐"
     case .albums: "收藏的专辑"
     case .artists: "关注的艺人"
@@ -14,10 +15,12 @@ enum LibraryRow: String, CaseIterable, Identifiable {
     case .mvs: "收藏的 MV"
     case .podcasts: "收藏的播客"
     case .recent: "最近播放"
+    case .queue: "播放队列"
     }
   }
   var icon: String {
     switch self {
+    case .allSongs: "music.note.list"
     case .liked: "heart"
     case .albums: "square.stack"
     case .artists: "music.microphone"
@@ -26,6 +29,7 @@ enum LibraryRow: String, CaseIterable, Identifiable {
     case .mvs: "play.rectangle"
     case .podcasts: "mic"
     case .recent: "clock.arrow.circlepath"
+    case .queue: "list.bullet"
     }
   }
   /// Stable identifiers kept from the first library layout (UI tests use them).
@@ -36,8 +40,8 @@ enum LibraryRow: String, CaseIterable, Identifiable {
     default: "library-" + rawValue
     }
   }
-  var needsAccount: Bool { ![.liked, .recent, .downloads].contains(self) }
-  static let defaults: [LibraryRow] = [.liked, .albums, .artists, .downloads, .cloudDisk, .recent]
+  var needsAccount: Bool { ![.liked, .allSongs, .recent, .downloads, .queue].contains(self) }
+  static let defaults: [LibraryRow] = [.liked, .allSongs, .albums, .artists, .downloads, .cloudDisk, .recent, .queue]
 }
 
 /// The listener's chosen library rows, in order, kept on this device.
@@ -48,7 +52,13 @@ enum LibraryRow: String, CaseIterable, Identifiable {
   }
   init() {
     let saved = UserDefaults.musicPreferences.stringArray(forKey: key)?.compactMap(LibraryRow.init)
-    rows = saved ?? LibraryRow.defaults
+    var initial = saved ?? LibraryRow.defaults
+    if !UserDefaults.musicPreferences.bool(forKey: "library.hasAllSongs") {
+      if !initial.contains(.allSongs) { initial.insert(.allSongs, at: min(1, initial.count)) }
+      UserDefaults.musicPreferences.set(initial.map(\.rawValue), forKey: key)
+      UserDefaults.musicPreferences.set(true, forKey: "library.hasAllSongs")
+    }
+    rows = initial
   }
   func shows(_ row: LibraryRow) -> Bool { rows.contains(row) }
   func set(_ row: LibraryRow, _ on: Bool) {
@@ -60,6 +70,8 @@ enum LibraryRow: String, CaseIterable, Identifiable {
 struct Library: View {
   @Environment(Player.self) var player
   @Environment(CloudConnection.self) private var cloud
+  @State private var shelf = LibraryShelf(owner: DownloadCenter.shared.owner)
+  @State private var downloads = [Song]()
   @State private var layout = LibraryLayout()
   @State private var editing = false
   @State private var creating = false
@@ -68,23 +80,36 @@ struct Library: View {
   @FocusState private var searching: Bool
 
   var body: some View {
+    let collections = cloud.collections
+    let items = LibraryShelf.merged([
+      player.likedSongs.map(ShelfItem.song), collections.albums.map(ShelfItem.album),
+      cloud.savedLists.map(ShelfItem.list), collections.artists.map(ShelfItem.artist),
+      cloud.ownLists.map(ShelfItem.list), downloads.map(ShelfItem.song)
+    ])
+    let ids = items.map(\.id)
+    let complete = downloads.count == DownloadCenter.shared.completed.count &&
+      (cloud.account == nil || (cloud.listsLoaded && cloud.likedLoaded &&
+       collections.loaded.isSuperset(of: [.album, .artist]) && collections.failed.isDisjoint(with: [.album, .artist])))
+    let syncing = !cloud.pending.isEmpty || !collections.loading.isEmpty
     GeometryReader { g in
       let w = g.size.width
       ScrollView {
-        VStack(alignment: .leading, spacing: 24) {
-          HStack {
-            Text("资料库").font(.largeTitle.bold())
-            Spacer()
-            Button("编辑") { editing = true }.font(.body.weight(.medium)).foregroundStyle(.pink)
-              .accessibilityIdentifier("editLibrary")
-          }.padding(.horizontal, 20)
-          searchField
+        VStack(alignment: .leading, spacing: Layout.sectionGap) {
+          VStack(spacing: 14) {
+            PageHeader(title: "资料库") {
+              Button("编辑") { editing = true }.font(.subheadline.weight(.semibold)).foregroundStyle(.pink)
+                .frame(minWidth: 44, minHeight: 44).accessibilityIdentifier("editLibrary")
+            }
+            CatalogField(prompt: "在资料库中搜索", identifier: "librarySearch", query: $query, focus: $searching,
+                         submit: { searching = false })
+          }
           if !query.trimmingCharacters(in: .whitespaces).isEmpty {
-            LibrarySearchResults(query: query, width: (w - 52) / 2)
+            LibrarySearchResults(query: query, width: (w - 52) / 2, shelf: shelf, indexed: items.flatMap { shelf.indexed[$0.id] ?? [] }).id(DownloadCenter.shared.owner)
           } else {
+            ShelfSection(shelf: shelf, items: items, pinned: true, width: w * 0.28)
             rows
+            ShelfSection(shelf: shelf, items: items, pinned: false, width: w * 0.3)
             if let account = cloud.account {
-              recentlyAdded(width: w * 0.3)
               listSection("创建的歌单", sorted(cloud.ownLists), width: (w - 52) / 2, empty: "还没有创建歌单", add: true)
               listSection("收藏的歌单", sorted(cloud.savedLists), width: (w - 52) / 2, empty: "还没有收藏歌单", add: false)
               syncStatus(account)
@@ -92,10 +117,25 @@ struct Library: View {
               CloudSignInPrompt(message: "登录后，这里会显示你在网易云音乐喜欢的歌曲、收藏的专辑和艺人、创建和收藏的歌单。")
             }
           }
-        }.padding(.vertical, 14)
-      }.refreshable { await cloud.refresh() }
+        }.padding(.top, 14).padding(.bottom, 28)
+      }.refreshable {
+        await cloud.refresh()
+        guard !Task.isCancelled, cloud.account != nil, shelf.owner == DownloadCenter.shared.owner else { return }
+        async let albums: Void = collections.load(.album, from: cloud.service, force: true)
+        async let artists: Void = collections.load(.artist, from: cloud.service, force: true)
+        _ = await (albums, artists)
+      }
         .scrollDismissesKeyboard(.immediately)
     }.buttonStyle(.plain).toolbar(.hidden, for: .navigationBar)
+      .task(id: DownloadCenter.shared.completed.map(\.id)) {
+        downloads = OnlineCatalog.shared.songs(for: DownloadCenter.shared.completed.sorted { $0.date > $1.date }.map(\.track))
+      }
+      .onChange(of: ids + [complete ? "ready" : "sync", syncing ? "busy" : "idle"], initial: true) {
+        guard DownloadCenter.shared.owner == shelf.owner,
+              DownloadCenter.folderName(for: cloud.account?.userID) == shelf.owner else { return }
+        if complete || !syncing { shelf.observe(ids, complete: complete) }
+        else { shelf.restoreIndex() }
+      }
       .sheet(isPresented: $editing) { LibraryEditor(layout: layout).presentationDetents([.medium, .large]) }
       .sheet(isPresented: $creating) { NavigationStack { CreatePlaylist() }.presentationDetents([.medium]) }
       .task(id: cloud.account?.userID) {
@@ -104,18 +144,6 @@ struct Library: View {
         async let b: Void = cloud.collections.load(.artist, from: cloud.service)
         _ = await (a, b)
       }
-  }
-
-  private var searchField: some View {
-    HStack(spacing: 8) {
-      Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-      TextField("在资料库中搜索", text: $query).focused($searching).autocorrectionDisabled()
-        .accessibilityIdentifier("librarySearch")
-      if !query.isEmpty {
-        Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-          .accessibilityLabel("清除")
-      }
-    }.padding(.horizontal, 12).frame(height: 38).background(Layout.panel, in: Capsule()).padding(.horizontal, 20)
   }
 
   private var rows: some View {
@@ -144,6 +172,8 @@ struct Library: View {
     case .albums: cloud.collections.albums.count
     case .artists: cloud.collections.artists.count
     case .downloads: DownloadCenter.shared.completed.count
+    case .recent: player.activity.recentIDs.count
+    case .queue: player.queue.count
     default: 0
     }
   }
@@ -151,9 +181,11 @@ struct Library: View {
   @ViewBuilder private func destination(_ row: LibraryRow) -> some View {
     switch row {
     case .liked: LikedSongsView()
-    case .albums: SavedAlbumsView()
-    case .artists: FollowedArtistsView()
+    case .allSongs: AllLibrarySongs(shelf: shelf)
+    case .albums: SavedAlbumsView(shelf: shelf)
+    case .artists: FollowedArtistsView(shelf: shelf)
     case .recent: PlaybackHistory()
+    case .queue: QueueList().padding(.horizontal, 20).navigationTitle("播放队列")
     case .downloads: DownloadsView()
     case .cloudDisk: CloudDiskView()
     case .mvs: SavedMVsView()
@@ -169,29 +201,6 @@ struct Library: View {
     }
   }
 
-  /// Newest likes, as covers.
-  @ViewBuilder private func recentlyAdded(width: CGFloat) -> some View {
-    let songs = Array(player.likedSongs.prefix(12))
-    if !songs.isEmpty {
-      VStack(alignment: .leading, spacing: 10) {
-        NavigationLink { LikedSongsView() } label: { SectionTitle(title: "最近添加") }.padding(.horizontal, 20)
-        ScrollView(.horizontal) {
-          LazyHStack(alignment: .top, spacing: Layout.gap) {
-            ForEach(songs) { song in
-              Button { player.select(song, in: songs) } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                  Artwork(id: song.id, radius: 9).frame(width: width, height: width)
-                  Text(song.title).font(.caption.bold())
-                  Text(song.artist).font(.caption2).foregroundStyle(.secondary)
-                }.frame(width: width, alignment: .leading).lineLimit(1)
-              }.songActions(song)
-            }
-          }.padding(.horizontal, 20)
-        }.scrollIndicators(.hidden)
-      }
-    }
-  }
-
   private func listSection(_ title: String, _ lists: [CloudList], width: CGFloat, empty: String, add: Bool)
     -> some View
   {
@@ -199,6 +208,7 @@ struct Library: View {
       HStack {
         Text(title).font(Layout.section)
         Spacer()
+        if !add && !lists.isEmpty { ManageShelf(shelf: shelf, kind: .playlist) }
         if add {
           Button { creating = true } label: { Image(systemName: "plus").font(.title3.weight(.semibold)) }
             .foregroundStyle(.pink).accessibilityLabel("新建歌单").accessibilityIdentifier("createPlaylist")
@@ -228,7 +238,7 @@ struct Library: View {
       ) {
         ForEach(lists) { list in
           CloudListTile(list: list, width: width, personal: true)
-            .contextMenu { ListMenu(list: list, own: add) }
+            .contextMenu { PinAction(shelf: shelf, item: .list(list)); ListMenu(list: list, own: add) }
         }
       }
     }.padding(.horizontal, 20)
@@ -237,7 +247,7 @@ struct Library: View {
   private func syncStatus(_ account: MusicAccount) -> some View {
     VStack(alignment: .leading, spacing: 4) {
       if let problem = cloud.problem {
-        Label(problem, systemImage: "exclamationmark.triangle")
+        RetryBanner(message: problem) { await cloud.refresh() }
       } else if !cloud.pending.isEmpty {
         Label("正在同步网易云资料库…", systemImage: "arrow.triangle.2.circlepath")
       } else if let date = cloud.syncedAt {
@@ -306,19 +316,28 @@ private struct LibraryEditor: View {
   }
 }
 
-/// Library search over liked songs, playlists, saved albums and followed artists.
+enum LibrarySongs {
+  static func match(_ songs: [Song], query: String) -> [Song] {
+    let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    var seen = Set<Int>()
+    return songs.filter { song in
+      seen.insert(song.id).inserted && (key.isEmpty || song.title.localizedStandardContains(key)
+        || song.artist.localizedStandardContains(key) || song.remote?.album?.localizedStandardContains(key) == true)
+    }
+  }
+}
+
 private struct LibrarySearchResults: View {
   let query: String
   let width: CGFloat
+  let shelf: LibraryShelf
+  let indexed: [Song]
+  @State private var downloaded = [Song]()
   @Environment(Player.self) private var player
   @Environment(CloudConnection.self) private var cloud
   var body: some View {
     let key = query.trimmingCharacters(in: .whitespaces)
-    let songs = (player.likedSongs + player.activity.recent).reduce(into: [Song]()) { all, s in
-      if !all.contains(s), s.title.localizedCaseInsensitiveContains(key) || s.artist.localizedCaseInsensitiveContains(key) {
-        all.append(s)
-      }
-    }
+    let songs = LibrarySongs.match(player.likedSongs + player.activity.recent + downloaded + indexed, query: key)
     let lists = cloud.lists.filter { $0.name.localizedCaseInsensitiveContains(key) }
     let albums = cloud.collections.albums.filter { $0.name.localizedCaseInsensitiveContains(key) || $0.by.localizedCaseInsensitiveContains(key) }
     let artists = cloud.collections.artists.filter { $0.name.localizedCaseInsensitiveContains(key) }
@@ -328,22 +347,29 @@ private struct LibrarySearchResults: View {
       }
       if !songs.isEmpty {
         VStack(alignment: .leading) {
-          Text("歌曲").font(Layout.section)
-          SongList(songs: Array(songs.prefix(50)))
+          Text("歌曲 · \(songs.count)").font(Layout.section)
+          SongList(songs: songs).environment(\.queueSource, "资料库搜索")
         }.padding(.horizontal, 20)
       }
       if !artists.isEmpty {
         VStack(alignment: .leading) {
           Text("艺人").font(Layout.section)
-          ForEach(artists) { ArtistRow(artist: $0) }
+          ForEach(artists) { a in ArtistRow(artist: a).contextMenu { PinAction(shelf: shelf, item: .artist(a)) } }
         }.padding(.horizontal, 20)
       }
       if !albums.isEmpty || !lists.isEmpty {
         LazyVGrid(columns: [GridItem(.flexible(), alignment: .top), GridItem(.flexible(), alignment: .top)], spacing: 18) {
-          ForEach(albums) { CloudAlbumTile(album: $0, width: width) }
-          ForEach(lists) { CloudListTile(list: $0, width: width, personal: true) }
+          ForEach(albums) { a in CloudAlbumTile(album: a, width: width).contextMenu { PinAction(shelf: shelf, item: .album(a)) } }
+          ForEach(lists) { list in
+            CloudListTile(list: list, width: width, personal: true).contextMenu {
+              if !list.isLikedList { PinAction(shelf: shelf, item: .list(list)) }
+            }
+          }
         }.padding(.horizontal, 20)
       }
+    }
+    .task(id: DownloadCenter.shared.completed.map(\.id)) {
+      downloaded = OnlineCatalog.shared.songs(for: DownloadCenter.shared.completed.map(\.track))
     }
   }
 }
@@ -371,6 +397,7 @@ struct ArtistRow: View {
 }
 
 struct SavedAlbumsView: View {
+  let shelf: LibraryShelf
   @Environment(CloudConnection.self) private var cloud
   var body: some View {
     let c = cloud.collections
@@ -379,22 +406,25 @@ struct SavedAlbumsView: View {
         state(c, .album, empty: "还没有收藏专辑", icon: "square.stack")
       }
       LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), alignment: .top)], spacing: 20) {
-        ForEach(c.albums) { CloudAlbumTile(album: $0, width: 160) }
+        ForEach(c.albums) { a in CloudAlbumTile(album: a, width: 160).contextMenu { PinAction(shelf: shelf, item: .album(a)) } }
       }.padding()
     }.navigationTitle("收藏的专辑")
+      .toolbar { ManageShelf(shelf: shelf, kind: .album) }
       .task { await c.load(.album, from: cloud.service) }
       .refreshable { await c.load(.album, from: cloud.service, force: true) }
   }
 }
 
 struct FollowedArtistsView: View {
+  let shelf: LibraryShelf
   @Environment(CloudConnection.self) private var cloud
   var body: some View {
     let c = cloud.collections
     List {
       if c.artists.isEmpty { state(c, .artist, empty: "还没有关注艺人", icon: "music.microphone") }
-      ForEach(c.artists) { ArtistRow(artist: $0) }
+      ForEach(c.artists) { a in ArtistRow(artist: a).contextMenu { PinAction(shelf: shelf, item: .artist(a)) } }
     }.listStyle(.plain).navigationTitle("关注的艺人")
+      .toolbar { ManageShelf(shelf: shelf, kind: .artist) }
       .task { await c.load(.artist, from: cloud.service) }
       .refreshable { await c.load(.artist, from: cloud.service, force: true) }
   }

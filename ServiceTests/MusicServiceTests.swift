@@ -174,9 +174,12 @@ extension MusicServiceTests {
     let coldAccounts = MusicAccounts(prefs: prefs, store: store)
     let cold = CloudConnection(cacheRoot: root)
     cold.attach(coldAccounts)
+    var offline: String?
+    cold.onOfflineOwner = { offline = $0 }
     service.beforeReply = { throw URLError(.timedOut) }
     await cold.restore(using: service)
     XCTAssertNil(cold.account)
+    XCTAssertEqual(offline, "8")
     XCTAssertEqual(cold.daily, model.daily)
     XCTAssertNotNil(cold.cacheLabel)
     XCTAssertTrue(cold.canRecover)
@@ -187,7 +190,9 @@ extension MusicServiceTests {
     try store.save(Data([9]), for: .cloud)
     let switched = CloudConnection(cacheRoot: root)
     switched.attach(coldAccounts)
+    switched.onOfflineOwner = { offline = $0 }
     await switched.restore(using: service)
+    XCTAssertNil(offline)
     XCTAssertTrue(switched.daily.isEmpty)
     service.beforeReply = nil
     service.reject = true

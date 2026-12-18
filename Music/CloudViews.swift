@@ -41,6 +41,34 @@ struct LikedSongsView: View {
 }
 
 /// A NetEase playlist cover tile that opens the playlist.
+/// Keep the four main charts recognizable while the service has no artwork.
+private struct ChartArtwork: View {
+  let id: Int64
+  let side: CGFloat
+  static let styles: [Int64: (String, Color, Color)] = [
+    19_723_756: ("arrow.up.right", .pink, .purple),
+    2_884_035: ("waveform", .indigo, .blue),
+    3_779_629: ("sparkles", .cyan, .teal),
+    3_778_678: ("flame.fill", .orange, .red)
+  ]
+
+  var body: some View {
+    if let (symbol, top, bottom) = Self.styles[id] {
+      ZStack {
+        LinearGradient(colors: [top, bottom], startPoint: .topLeading, endPoint: .bottomTrailing)
+        Circle().fill(.black.opacity(0.26)).frame(width: side * 1.14)
+          .overlay {
+            ForEach(0..<12, id: \.self) { i in
+              Circle().strokeBorder(.white.opacity(0.15), lineWidth: 0.7).padding(CGFloat(i) * side * 0.029)
+            }
+          }.offset(x: side * 0.26, y: side * 0.24)
+        Image(systemName: symbol).font(.system(size: side * 0.31, weight: .bold))
+          .foregroundStyle(.white).shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+      }.frame(width: side, height: side).clipShape(.rect(cornerRadius: side * 0.13)).accessibilityHidden(true)
+    }
+  }
+}
+
 struct CloudListTile: View {
   let list: CloudList
   let width: CGFloat
@@ -50,7 +78,13 @@ struct CloudListTile: View {
       CloudPlaylist(id: list.id, name: list.name, personal: personal)
     } label: {
       VStack(alignment: .leading, spacing: 4) {
-        CloudCover(url: list.cover, seed: String(list.id), side: width)
+        Group {
+          if list.cover == nil && ChartArtwork.styles[list.id] != nil {
+            ChartArtwork(id: list.id, side: width)
+          } else {
+            CloudCover(url: list.cover, seed: String(list.id), side: width)
+          }
+        }
           .overlay(alignment: .bottomLeading) {
             if let frequency = list.updateFrequency, !frequency.isEmpty {
               Text(frequency).font(.caption2.bold()).foregroundStyle(.white).padding(.horizontal, 6)

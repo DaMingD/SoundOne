@@ -53,8 +53,16 @@ struct CloudSong: Decodable {
       try c.decodeIfPresent(Album.self, forKey: .album) ?? c.decodeIfPresent(Album.self, forKey: .al)
     duration =
       try c.decodeIfPresent(Int.self, forKey: .duration) ?? c.decodeIfPresent(Int.self, forKey: .dt)
-    number = (try? c.decodeIfPresent(Int.self, forKey: .no)) ?? (try? c.decodeIfPresent(Int.self, forKey: .position)) ?? nil
-    disc = (try? c.decodeIfPresent(String.self, forKey: .cd)) ?? (try? c.decodeIfPresent(String.self, forKey: .disc)) ?? nil
+    func integer(_ key: Keys) -> Int? {
+      if let value = try? c.decode(Int.self, forKey: key) { return value }
+      return (try? c.decode(String.self, forKey: key)).flatMap(Int.init)
+    }
+    func label(_ key: Keys) -> String? {
+      if let value = try? c.decode(String.self, forKey: key), !value.isEmpty { return value }
+      return integer(key).map(String.init)
+    }
+    number = integer(.no) ?? integer(.position)
+    disc = label(.cd) ?? label(.disc)
     publishTime = try? c.decodeIfPresent(Double.self, forKey: .publishTime)
     fee = try? c.decodeIfPresent(Int.self, forKey: .fee)
     let mvID = (try? c.decodeIfPresent(Int64.self, forKey: .mv)) ?? (try? c.decodeIfPresent(Int64.self, forKey: .mvid)) ?? nil

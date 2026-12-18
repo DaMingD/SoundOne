@@ -84,9 +84,12 @@ struct SessionStore: Sendable {
     prefs.removeObject(forKey: "demoAccounts")
   }
 
-  func bindCache(_ folder: String, to digest: String) {
+  func bindCache(_ folder: String, to digest: String, owner: String) {
+    prefs.set(owner, forKey: "home.localOwner.v1")
     prefs.set([digest: folder], forKey: "home.binding.v1")
   }
+
+  var localOwner: String? { prefs.string(forKey: "home.localOwner.v1") }
 
   func boundCache(for digest: String) -> String? {
     prefs.dictionary(forKey: "home.binding.v1")?[digest] as? String
@@ -145,7 +148,10 @@ struct SessionStore: Sendable {
   func disconnect(_ platform: MusicPlatform) throws {
     revisions[platform] = UUID()
     try store.remove(platform)
-    if platform == .cloud { prefs.removeObject(forKey: "home.binding.v1") }
+    if platform == .cloud {
+      prefs.removeObject(forKey: "home.binding.v1")
+      prefs.removeObject(forKey: "home.localOwner.v1")
+    }
     verified[platform] = nil
   }
 }
