@@ -7,7 +7,14 @@ build/
 *.mobileprovision
 *.p12
 *.p8
+*.key
+*.pem
+*.bak
+__pycache__/
+*.pyc
 .env*
+Server/deploy.json
+Server/deploy.local.json
 /导出/
 /预览/
 /Design/

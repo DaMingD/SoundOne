@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SoundOne · 发布管理</title><link rel="icon" href="/icon.png"><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body>
+<header><div class="bar">
+<div class="brand"><img src="/icon.png" alt="">SoundOne<span>管理台</span></div>
+<nav><button id="editor" class="active"><i data-i="edit"></i>内容编辑</button><button id="history"><i data-i="time"></i>发布历史</button></nav>
+<div class="status" id="status">正在连接</div>
+</div></header>
+<main>
+<section class="heading"><div><h1 id="title">公告与版本</h1><div class="muted" id="meta">正在读取 soundone.cn</div></div>
+<div class="actions"><button id="refresh" aria-label="刷新线上内容" title="刷新线上内容"><i data-i="refresh"></i></button><button id="publish" class="primary" disabled><i data-i="send"></i>发布更改</button></div></section>
+<div id="notice" hidden role="status"></div>
+<div class="layout">
+<div>
+<div id="form">
+<fieldset id="fields" disabled>
+<section class="card">
+<div class="row"><h2><i data-i="box"></i>版本信息</h2><span class="badge" id="save">加载中</span></div>
+<div class="inputs"><label>版本号<input id="version" maxlength="32" placeholder="0.1.15" autocomplete="off"></label>
+<label>构建号 <span>Build</span><input id="build" type="number" min="1" step="1" placeholder="16"></label></div>
+<label>更新说明<textarea id="notes" rows="4" placeholder="这一版有哪些改进？"></textarea></label>
+</section>
+<section class="card">
+<div class="row"><h2><i data-i="bell"></i>应用内公告 <small id="count">0</small></h2><button id="add" class="link"><i data-i="plus"></i>新增公告</button></div>
+<div id="items"></div>
+</section>
+<div class="row foot"><span><i data-i="lock"></i>草稿只保存在此浏览器</span><button class="sub" id="reset">撤销本地更改</button></div>
+</fieldset></div>
+<section class="card" id="archive" hidden><h2><i data-i="time"></i>线上记录</h2><p class="muted">按替换时间排列。选择备份可预览，恢复仅写入草稿。</p><div id="records"></div></section>
+</div>
+<aside>
+<div class="row"><h2>App 预览</h2><button id="theme" class="sub"><i data-i="sun"></i>浅色</button></div>
+<div id="phone">
+<div class="top"><i data-i="back"></i>公告与版本<i data-i="more"></i></div>
+<div class="hero"><div id="waves"></div><img src="/icon.png" alt=""><strong>SoundOne</strong><span id="pv"></span></div>
+<div class="screen"><h3>版本记录</h3><article><strong id="pb"></strong><p id="pn"></p></article><h3>公告</h3><div id="pa"></div></div>
+</div>
+<div class="security"><i data-i="shield"></i><span>Ed25519 本机签名</span></div>
+</aside>
+</div></main>
+<dialog id="dialog"><h2 id="prompt"></h2><div id="detail"></div><input id="confirmText" autocomplete="off" placeholder="输入「发布」确认"><div class="actions"><button id="cancel">取消</button><button class="primary" id="ok">确认</button></div></dialog>
+</body></html>

@@ -1,4 +1,5 @@
 import SwiftUI
+import CryptoKit
 
 struct ProfileView: View {
   @Environment(\.dismiss) private var dismiss
@@ -90,7 +91,7 @@ struct ProfileView: View {
 }
 
 struct SoundOneNews: Decodable {
-  struct Notice: Decodable, Identifiable {
+  struct Notice: Decodable, Identifiable, Equatable {
     let id: String
     let title: String
     let body: String
@@ -102,6 +103,36 @@ struct SoundOneNews: Decodable {
   let notes: String
   let announcements: [Notice]
 
+  private struct Envelope: Decodable {
+    let signedPayload: Data
+    let signature: Data
+  }
+
+  private struct Revision: Decodable { let revision: Int64 }
+
+  static func verified(_ data: Data, previous: Data = Data()) throws -> Self {
+    let decoder = JSONDecoder()
+    let key = try Curve25519.Signing.PublicKey(
+      rawRepresentation: Data(base64Encoded: "5QcQqyQhNaFh9gFSi68wWKQIfsgXH43swVgSu1yBem0=")!)
+    func unpack(_ bytes: Data) throws -> (Self, Int64) {
+      let envelope = try decoder.decode(Envelope.self, from: bytes)
+      let payload = envelope.signedPayload
+      guard key.isValidSignature(envelope.signature, for: payload) else { throw URLError(.badServerResponse) }
+      let news = try parse(payload)
+      let revision = try decoder.decode(Revision.self, from: payload).revision
+      let legacy = try parse(bytes)
+      guard revision > 0, news.version == legacy.version, news.build == legacy.build,
+        news.notes == legacy.notes, news.announcements == legacy.announcements
+      else { throw URLError(.badServerResponse) }
+      return (news, revision)
+    }
+    let (news, revision) = try unpack(data)
+    if !previous.isEmpty, let (_, last) = try? unpack(previous), revision < last {
+      throw URLError(.badServerResponse)
+    }
+    return news
+  }
+
   static func parse(_ data: Data) throws -> Self {
     let news = try JSONDecoder().decode(Self.self, from: data)
     guard news.schema == 1, news.build > 0, !news.version.isEmpty,
@@ -112,7 +143,7 @@ struct SoundOneNews: Decodable {
   }
 
   static func fetch() async throws -> Data {
-    let url = URL(string: "https://soundone.damingd.xyz/v1/announcements.json")!
+    let url = URL(string: "https://soundone.cn/v1/announcements.json")!
     let config = URLSessionConfiguration.ephemeral
     config.httpShouldSetCookies = false
     config.urlCredentialStorage = nil
@@ -132,7 +163,7 @@ struct SoundOneNews: Decodable {
 }
 
 private struct SoundOneNewsView: View {
-  @AppStorage("soundOneNews.v1") private var cached = Data()
+  @AppStorage("soundOneNews.signed.v1") private var cached = Data()
   @State private var failed = false
   @State private var loading = false
   private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
@@ -148,7 +179,7 @@ private struct SoundOneNewsView: View {
             .foregroundStyle(.secondary)
         }
       }
-      if let news = try? SoundOneNews.parse(cached) {
+      if let news = try? SoundOneNews.verified(cached) {
         Section(news.build > (Int(build) ?? 0) ? "有新版本" : "版本记录") {
           Text("SoundOne \(news.version) (\(news.build))").font(.headline)
           Text(verbatim: news.notes)
@@ -176,7 +207,7 @@ private struct SoundOneNewsView: View {
     defer { loading = false }
     do {
       let data = try await SoundOneNews.fetch()
-      _ = try SoundOneNews.parse(data)
+      _ = try SoundOneNews.verified(data, previous: cached)
       try Task.checkCancellation()
       cached = data
     } catch { failed = !Task.isCancelled }

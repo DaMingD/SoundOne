@@ -1914,3 +1914,20 @@ extension RoundTests {
     XCTAssertThrowsError(try SoundOneNews.parse(Data(json.replacingOccurrences(of: "[{", with: #"[{"id":"a","title":"重复","body":"内容"},{"#).utf8)))
   }
 }
+
+extension RoundTests {
+  func testSoundOneNewsSignature() throws {
+    let signed = #"{"schema": 1, "version": "0.1.15", "build": 16, "notes": "测试", "announcements": [], "signedPayload": "eyJzY2hlbWEiOiAxLCAidmVyc2lvbiI6ICIwLjEuMTUiLCAiYnVpbGQiOiAxNiwgIm5vdGVzIjogIua1i+ivlSIsICJhbm5vdW5jZW1lbnRzIjogW10sICJyZXZpc2lvbiI6IDF9", "signature": "0H8mKIO6fhfFPFnHJ+8DoKF7SAjwGV4JCwrSTle0Vh5h3fz3QTMnB+s4+cKxzY3/mHYgFPkKkZnpXao0b5FIAg=="}"#
+    let data = Data(signed.utf8)
+    let newer = Data(#"{"schema": 1, "version": "0.1.15", "build": 16, "notes": "测试", "announcements": [], "signedPayload": "eyJzY2hlbWEiOiAxLCAidmVyc2lvbiI6ICIwLjEuMTUiLCAiYnVpbGQiOiAxNiwgIm5vdGVzIjogIua1i+ivlSIsICJhbm5vdW5jZW1lbnRzIjogW10sICJyZXZpc2lvbiI6IDJ9", "signature": "jY00Rzv1bP/9Ft9jj97qjPUiwYXzsBr7hikzqrXE9qZFyJP7juuUxPA/M6Qs71wVA00d7eUmm9z3M2nXVAfFCg=="}"#.utf8)
+    XCTAssertEqual(try SoundOneNews.verified(data).build, 16)
+    XCTAssertNoThrow(try SoundOneNews.verified(newer, previous: data))
+    XCTAssertThrowsError(try SoundOneNews.verified(data, previous: newer))
+    XCTAssertThrowsError(try SoundOneNews.verified(Data(signed.replacingOccurrences(of: "测试", with: "篡改").utf8)))
+    var invalid = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    invalid["signature"] = Data(repeating: 0, count: 64).base64EncodedString()
+    XCTAssertThrowsError(try SoundOneNews.verified(JSONSerialization.data(withJSONObject: invalid)))
+    invalid.removeValue(forKey: "signature")
+    XCTAssertThrowsError(try SoundOneNews.verified(JSONSerialization.data(withJSONObject: invalid)))
+  }
+}

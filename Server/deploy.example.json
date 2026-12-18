@@ -1,0 +1,7 @@
+{
+  "ssh_target": "ops@your-server.example",
+  "ssh_key": "~/.ssh/id_ed25519",
+  "signing_key": "~/.config/soundone/news.key",
+  "remote_dir": "/srv/soundone",
+  "openssl": "/opt/homebrew/bin/openssl"
+}

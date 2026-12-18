@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>SoundOne 听一 · 听一首，就听进去。</title>
+  <meta name="description" content="SoundOne 听一：为 iOS 26 打造的原生 SwiftUI 音乐播放器。逐字歌词、AutoMix 节拍衔接、Liquid Glass 界面。当前支持网易云音乐账号，开源（GPL-3.0）。" />
+  <meta name="theme-color" content="#1c1419" />
+  <meta name="color-scheme" content="dark" />
+  <meta property="og:title" content="SoundOne 听一 · 听一首，就听进去。" />
+  <meta property="og:description" content="为 iOS 26 打造的原生音乐播放器。逐字歌词、AutoMix 节拍衔接、Liquid Glass 界面。" />
+  <meta property="og:image" content="assets/img/icon.png" />
+  <link rel="icon" href="assets/img/icon.png" />
+  <link rel="apple-touch-icon" href="assets/img/icon.png" />
+  <link rel="stylesheet" href="assets/css/site.css" />
+</head>
+<body>
+  <!-- 随滚动呼应封面光色的环境光层 -->
+  <div class="ambient" aria-hidden="true">
+    <div class="ambient__sun"></div>
+    <div class="ambient__sea"></div>
+    <div class="ambient__grain"></div>
+  </div>
+
+  <a class="skip" href="#main">跳到正文</a>
+
+  <header class="nav" data-nav>
+    <a class="brand" href="#top" aria-label="SoundOne 听一 首页">
+      <img src="assets/img/icon.png" width="32" height="32" alt="" />
+      <span class="brand__cn">听一</span>
+      <span class="brand__en">SoundOne</span>
+    </a>
+    <button type="button" class="menu" aria-expanded="false" aria-controls="sections">目录<span aria-hidden="true">⌄</span></button>
+    <nav class="nav__links" id="sections" aria-label="页面导航">
+      <a href="#lyrics">歌词</a>
+      <a href="#automix">AutoMix</a>
+      <a href="#roam">漫游</a>
+      <a href="#library">资料库</a>
+      <a href="#get">获取与更新</a>
+    </nav>
+    <a class="nav__gh" href="https://github.com/DaMingD/SoundOne" rel="noopener" aria-label="在 GitHub 查看 SoundOne 源码">
+      <svg viewBox="0 0 16 16" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      <span>GitHub</span>
+    </a>
+  </header>
+
+  <main id="main">
+    <!-- ============ 首屏 ============ -->
+    <section class="hero" id="top" data-glow="dusk">
+      <div class="hero__copy">
+        <p class="eyebrow">原生 iOS 音乐播放器 · iOS 26+</p>
+        <h1 class="hero__title" data-sweep aria-label="听一首，就听进去。">听一首，<br />就听进去。</h1>
+        <p class="hero__lede">看歌词随人声逐字亮起，<br class="br-wide" />让 AutoMix 把下一首歌接进来。</p>
+      </div>
+
+      <div class="hero__stage">
+        <!-- 单机：HTML 重绘的歌词页（非截图），静音演示 -->
+        <figure class="phone" aria-label="逐字歌词静音演示">
+          <div class="phone__screen" data-player>
+            <div class="phone__bg" aria-hidden="true"></div>
+            <div class="phone__island" aria-hidden="true"></div>
+            <div class="phone__grabber" aria-hidden="true"></div>
+
+            <div class="np">
+              <img class="np__cover" src="assets/img/cover.jpg" width="48" height="48" alt="" />
+              <div class="np__meta">
+                <strong>暮色之后</strong>
+                <span>听一 · 原创演示歌词</span>
+              </div>
+            </div>
+
+            <div class="lyrics" data-lyrics>
+              <ol class="lyrics__track" data-track aria-label="歌词，点击任一行跳转"></ol>
+            </div>
+
+            <div class="ctrl">
+              <div class="scrub">
+                <input class="scrub__input" type="range" min="0" max="30000" step="10" value="0"
+                       aria-label="演示进度" aria-valuetext="0 秒" data-scrub />
+                <div class="scrub__rail" aria-hidden="true"><i data-fill></i><b data-knob></b></div>
+              </div>
+              <div class="ctrl__row">
+                <span class="ctrl__t" data-elapsed>0:00</span>
+                <span class="ctrl__pill"><svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path fill="currentColor" d="M3 6h2l3-3v10L5 10H3zM11.3 5.3l1.4 1.4-1.3 1.3 1.3 1.3-1.4 1.4L10 9.4 8.7 10.7 7.3 9.3 8.6 8 7.3 6.7l1.4-1.4L10 6.6z"/></svg>静音演示</span>
+                <span class="ctrl__t" data-remain>−0:30</span>
+              </div>
+              <div class="ctrl__buttons">
+                <button type="button" class="cbtn" data-prev aria-label="上一句">
+                  <svg viewBox="0 0 32 20" aria-hidden="true"><path d="M15 2v16L3 10zM29 2v16L17 10z"/></svg>
+                </button>
+                <button type="button" class="cbtn cbtn--play" data-play aria-label="暂停演示" aria-pressed="true">
+                  <svg class="i-play" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3l12 7-12 7z"/></svg>
+                  <svg class="i-pause" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3h3.4v14H5zM11.6 3H15v14h-3.4z"/></svg>
+                </button>
+                <button type="button" class="cbtn" data-next aria-label="下一句">
+                  <svg viewBox="0 0 32 20" aria-hidden="true"><path d="M3 2v16l12-8zM17 2v16l12-8z"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </figure>
+        <p class="stage__hint">拖动进度条，或点任意一行歌词跳转 · 全程无声</p>
+      </div>
+
+      <div class="hero__actions">
+        <div class="cta">
+          <a class="btn btn--primary" href="https://github.com/DaMingD/SoundOne" rel="noopener">在 GitHub 查看源码</a>
+          <a class="btn btn--ghost" href="#get">获取与更新</a>
+        </div>
+        <p class="fineprint">支持网易云音乐账号 · 暂未开放 IPA 下载</p>
+      </div>
+    </section>
+
+    <!-- ============ 歌词注脚 ============ -->
+    <section class="liner" id="lyrics" data-glow="dusk" aria-labelledby="liner-title">
+      <h2 class="visually-hidden" id="liner-title">沉浸式歌词</h2>
+      <ol class="liner__list">
+        <li><span class="liner__no">01</span><p><strong>按真实字宽逐字高亮</strong>中英混排不偏移，长句换行后高亮平滑跨行。</p></li>
+        <li><span class="liner__no">02</span><p><strong>原文、罗马音、译文分行</strong>轻点任一句，从那一刻开始听。</p></li>
+        <li><span class="liner__no">03</span><p><strong>歌词跟着歌声走</strong>往前翻几句，停手后自动回到正在唱的那一行。</p></li>
+        <li><span class="liner__no">04</span><p><strong>为耳机分别校准</strong>蓝牙耳机与 AirPlay 可独立设置歌词时间偏移。</p></li>
+      </ol>
+    </section>
+
+    <!-- ============ AutoMix ============ -->
+    <section class="mix" id="automix" data-glow="ember" aria-labelledby="mix-title" data-mix>
+      <div class="sec-head">
+        <p class="eyebrow">AutoMix 智能衔接</p>
+        <h2 class="sec-title" id="mix-title">上一首的尾奏，<br />接上下一首的前奏。</h2>
+        <p class="sec-lede">分析本地下载与缓存音频的前奏、尾奏节拍和 BPM。节拍接近时对齐切入，播放速度微调不超过 2%，音高不变。</p>
+      </div>
+
+      <div class="mix__stage" aria-hidden="true">
+        <svg class="mix__loop" viewBox="0 0 600 200" preserveAspectRatio="xMidYMid meet">
+          <defs>
+            <linearGradient id="loopG" x1="0" x2="1">
+              <stop offset="0" stop-color="#ff5a7a" />
+              <stop offset=".5" stop-color="#ff9a5c" />
+              <stop offset="1" stop-color="#9b6bff" />
+            </linearGradient>
+          </defs>
+          <path class="mix__loop-path" d="M300 100 C 360 20, 520 20, 520 100 S 360 180, 300 100 S 80 20, 80 100 S 240 180, 300 100 Z" />
+          <path class="mix__loop-glow" data-loop d="M300 100 C 360 20, 520 20, 520 100 S 360 180, 300 100 S 80 20, 80 100 S 240 180, 300 100 Z" />
+        </svg>
+
+        <div class="deck">
+          <div class="deck__row deck__row--a">
+            <span class="deck__label">尾奏 · A</span>
+            <div class="wave" data-wave="a"></div>
+          </div>
+          <div class="deck__row deck__row--b" data-deck-b>
+            <span class="deck__label">前奏 · B</span>
+            <div class="wave" data-wave="b"></div>
+          </div>
+          <div class="deck__grid" data-grid></div>
+          <div class="deck__status"><span data-mix-status>寻找节拍…</span></div>
+        </div>
+        <p class="mix__note">示意动画，不代表某两首具体歌曲的分析结果</p>
+      </div>
+
+      <dl class="modes">
+        <div><dt>关闭</dt><dd>一首放完，再放下一首。</dd></div>
+        <div><dt>无缝播放</dt><dd>Gapless，专辑曲目之间不留空隙。</dd></div>
+        <div><dt>交叉渐变</dt><dd>可自定义时长，也可自适应。</dd></div>
+        <div class="is-key"><dt>AutoMix</dt><dd>节拍对齐切入。参考歌词时间轴，避开两段人声重叠。按专辑顺序播放时，保留原有的曲目衔接。</dd></div>
+      </dl>
+    </section>
+
+    <!-- ============ 漫游 ============ -->
+    <section class="roam" id="roam" data-glow="tide" aria-labelledby="roam-title" data-roam>
+      <div class="roam__shot">
+        <span class="station-display" data-current-station>私人漫游</span>
+        <img src="assets/img/roam.jpg" width="331" height="720" loading="lazy" alt="SoundOne 漫游界面截图：当前播放与上滑开始漫游提示" />
+      </div>
+      <div class="roam__body">
+        <p class="eyebrow">漫游</p>
+        <h2 class="sec-title" id="roam-title">不知道听什么，<br />就换个频道。</h2>
+        <p class="sec-lede">选个喜欢的频道，让音乐接着放。错过的歌，随时可以在漫游记录里找回来。</p>
+
+        <div class="tuner" role="radiogroup" aria-label="漫游方式">
+          <div class="tuner__scale" aria-hidden="true"></div>
+          <div class="tuner__needle" data-needle aria-hidden="true"></div>
+          <div class="tuner__stations">
+            <button type="button" role="radio" aria-checked="true" data-station="私人漫游">私人漫游</button>
+            <button type="button" role="radio" aria-checked="false" data-station="探索新歌">探索新歌</button>
+            <button type="button" role="radio" aria-checked="false" data-station="熟悉的歌">熟悉的歌</button>
+            <button type="button" role="radio" aria-checked="false" data-station="心动模式">心动模式</button>
+            <button type="button" role="radio" aria-checked="false" data-station="我喜欢的音乐">我喜欢的音乐</button>
+          </div>
+        </div>
+        <p class="tuner__count"><span class="num">13</span>个场景与曲风频道</p>
+      </div>
+    </section>
+
+    <!-- ============ 资料库与存储 ============ -->
+    <section class="lib" id="library" data-glow="night" aria-labelledby="lib-title">
+      <div class="sec-head sec-head--center">
+        <p class="eyebrow">资料库 · 队列 · 离线</p>
+        <h2 class="sec-title" id="lib-title">收进来的歌，<br />都有自己的位置。</h2>
+      </div>
+
+      <div class="lib__score">
+        <figure class="lib__shot lib__shot--left">
+          <img src="assets/img/library.jpg" width="331" height="720" loading="lazy" alt="SoundOne 资料库截图：分类入口、已置顶歌单与最近添加" />
+          <figcaption>资料库</figcaption>
+        </figure>
+
+        <ol class="staff">
+          <li><span class="staff__k">置顶</span><span class="staff__v">歌单、专辑、艺人都能置顶，并自定义排序</span></li>
+          <li><span class="staff__k">聚合</span><span class="staff__v">汇总最近添加，全部歌曲去重合并，资料库内可深度搜索</span></li>
+          <li><span class="staff__k">队列</span><span class="staff__v">搜索中多选，批量接下来播放、移到末尾、下载或加入歌单</span></li>
+          <li><span class="staff__k">撤销</span><span class="staff__v">移除、排序、清空都能一键撤销，当前播放进度不变</span></li>
+          <li><span class="staff__k">下载</span><span class="staff__v">重启后保留下载队列，断网自动等待、恢复续传</span></li>
+        </ol>
+
+        <figure class="lib__shot lib__shot--right">
+          <img src="assets/img/storage.jpg" width="331" height="720" loading="lazy" alt="SoundOne 下载与缓存截图：粒子流动的存储空间圆环" />
+          <figcaption>下载与缓存</figcaption>
+        </figure>
+      </div>
+
+      <div class="cache" data-cache>
+        <div class="cache__ring" aria-hidden="true">
+          <canvas data-particles></canvas>
+        </div>
+        <div class="cache__text">
+          <p class="cache__range"><span>250 MB</span><i aria-hidden="true"></i><span>10 GB</span></p>
+          <p>听过的片段自动缓存，空间上限由你决定。歌词单独保存，不同账号的缓存分开管理。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ 获取与更新 ============ -->
+    <section class="get" id="get" data-glow="dawn" aria-labelledby="get-title">
+      <div class="sec-head">
+        <p class="eyebrow">获取与更新</p>
+        <h2 class="sec-title" id="get-title">现在，从源码开始听。</h2>
+        <p class="sec-lede">SoundOne 暂未提供公开安装包，也没有上架 App Store。你可以从源码构建，装到自己的 iPhone 上。</p>
+      </div>
+
+      <div class="get__grid">
+        <div class="build">
+          <h3 class="build__title">从源码构建</h3>
+          <ol class="build__steps">
+            <li>准备支持 iOS 26 SDK 的 Xcode（运行在 macOS 上）。</li>
+            <li>克隆仓库并打开工程。
+              <div class="code" data-code>
+                <pre><code>git clone https://github.com/DaMingD/SoundOne.git
+cd SoundOne
+open MusicStudio.xcodeproj</code></pre>
+                <button type="button" class="code__copy" data-copy>复制</button>
+              </div>
+            </li>
+            <li>在 Signing &amp; Capabilities 中选择你的开发者团队，按 <kbd>⌘</kbd> <kbd>R</kbd> 运行到 iOS 26 及以上的设备。</li>
+          </ol>
+          <p class="build__more">
+            <a href="https://github.com/DaMingD/SoundOne" rel="noopener">GitHub · DaMingD/SoundOne</a>
+            <a href="https://github.com/DaMingD/SoundOne/blob/main/CHANGELOG.md" rel="noopener">完整更新日志</a>
+          </p>
+        </div>
+
+        <!-- 更新区：数据由 assets/js/site.js 中 SoundOneUpdates 接入 -->
+        <div class="updates" data-updates aria-live="polite">
+          <h3 class="build__title">最近更新</h3>
+          <div class="updates__body" data-updates-body>
+            <p class="updates__empty">版本信息加载中…</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="platforms">
+        <p><span class="dot dot--on" aria-hidden="true"></span>支持使用网易云音乐账号登录</p>
+        <p><span class="dot" aria-hidden="true"></span>QQ 音乐与跨平台资料库仍在规划中</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <div class="foot__brand">
+      <img src="assets/img/icon.png" width="40" height="40" alt="" />
+      <p><strong>听一 SoundOne</strong><span>听一首，就听进去。</span></p>
+    </div>
+    <p class="foot__meta">GPL-3.0 · <a href="https://github.com/DaMingD/SoundOne" rel="noopener">GitHub</a> · 页面歌词为原创演示文本</p>
+  </footer>
+
+  <script src="assets/js/site.js" defer></script>
+</body>
+</html>
