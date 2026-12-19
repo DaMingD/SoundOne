@@ -288,7 +288,13 @@ extension RoundTests {
     let name = "q-\(UUID().uuidString)"
     let prefs = UserDefaults(suiteName: name)!
     defer { prefs.removePersistentDomain(forName: name) }
-    XCTAssertEqual(QualityPolicy.make(prefs: prefs, cellular: false, constrained: false).ladder.first, "hires")
+    XCTAssertEqual(QualityPolicy.make(prefs: prefs, cellular: false, constrained: false).ladder, ["exhigh", "standard"])
+    XCTAssertEqual(QualityPolicy.make(prefs: prefs, cellular: true, constrained: false).ladder, ["standard"])
+    prefs.set("auto", forKey: "quality.wifi")
+    prefs.set("hires", forKey: "quality.cellular")
+    for cellular in [false, true] {
+      XCTAssertEqual(QualityPolicy.make(prefs: prefs, cellular: cellular, constrained: false).ladder.first, "hires")
+    }
     prefs.set("lossless", forKey: "quality.wifi")
     prefs.set(true, forKey: "quality.wifiOnlyHigh")
     XCTAssertEqual(QualityPolicy.make(prefs: prefs, cellular: false, constrained: false).ladder, ["lossless", "exhigh", "standard"])

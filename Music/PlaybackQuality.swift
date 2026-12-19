@@ -17,6 +17,9 @@ struct QualityPolicy: Equatable {
 
   func allowsPreload(local: Bool) -> Bool { local ? preloadsLocal : preloadsNext }
 
+  static let defaultWiFi = "exhigh"
+  static let defaultCellular = "standard"
+
   static let order = ["jymaster", "hires", "lossless", "exhigh", "standard"]
   /// Choices in settings; "auto" means the best the account can play.
   static let choices = ["auto", "standard", "exhigh", "lossless", "hires"]
@@ -40,8 +43,8 @@ struct QualityPolicy: Equatable {
   @MainActor static func make(
     prefs: UserDefaults = .musicPreferences, cellular: Bool, constrained: Bool
   ) -> QualityPolicy {
-    let wifi = prefs.string(forKey: "quality.wifi") ?? "auto"
-    let cell = prefs.string(forKey: "quality.cellular") ?? "auto"
+    let wifi = prefs.string(forKey: "quality.wifi") ?? defaultWiFi
+    let cell = prefs.string(forKey: "quality.cellular") ?? defaultCellular
     var choice = cellular ? cell : wifi
     let wifiOnly = cellular && prefs.bool(forKey: "quality.wifiOnlyHigh")
     if wifiOnly {
@@ -253,8 +256,8 @@ struct QualityView: View {
 
 struct PlaybackPreferences: View {
   @Environment(Player.self) private var player
-  @AppStorage("quality.wifi", store: .musicPreferences) private var wifi = "auto"
-  @AppStorage("quality.cellular", store: .musicPreferences) private var cellular = "auto"
+  @AppStorage("quality.wifi", store: .musicPreferences) private var wifi = QualityPolicy.defaultWiFi
+  @AppStorage("quality.cellular", store: .musicPreferences) private var cellular = QualityPolicy.defaultCellular
   @AppStorage("quality.download", store: .musicPreferences) private var download = "lossless"
   @AppStorage("quality.wifiOnlyHigh", store: .musicPreferences) private var wifiOnlyHigh = false
   @AppStorage("quality.degrade", store: .musicPreferences) private var degrade = true
@@ -287,7 +290,7 @@ struct PlaybackPreferences: View {
       } header: {
         Text("音质")
       } footer: {
-        Text("「自动」会请求账号可播放的最高音质。开启「仅 Wi-Fi 高音质」后，蜂窝网络最高使用极高音质；低数据模式下自动降为标准音质。只能试听的歌曲会明确标注为试听片段。")
+        Text("默认在 Wi-Fi 下用极高音质，蜂窝网络用标准音质，减少流量和缓存占用。「自动」会请求最高可用音质。开启「仅 Wi-Fi 下播放高音质」后，蜂窝网络最高使用极高音质。")
       }
       Section {
         Toggle("预加载下一首", isOn: $preload)

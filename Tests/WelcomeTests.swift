@@ -1,12 +1,13 @@
 import XCTest
 
 @MainActor final class WelcomeTests: XCTestCase {
-  func launch(webTimeout: Bool = false) -> XCUIApplication {
+  func launch(webTimeout: Bool = false, dailyArtwork: Bool = false) -> XCUIApplication {
     continueAfterFailure = false
     let app = XCUIApplication()
     app.launchEnvironment["MUSIC_TEST_SUITE"] = "MusicUITest." + UUID().uuidString
     app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
     if webTimeout { app.launchEnvironment["TEST_WEB_TIMEOUT"] = "1" }
+    if dailyArtwork { app.launchEnvironment["TEST_DAILY_ARTWORK"] = "1" }
     app.launch()
     return app
   }
@@ -36,6 +37,19 @@ import XCTest
     XCTAssertTrue(app.webViews.buttons["手机号登录"].waitForExistence(timeout: 20))
     XCTAssertFalse(app.staticTexts["等待扫码"].exists)
   }
+  func testHomeAvatarWithDailyArtwork() {
+    let app = launch(dailyArtwork: true)
+    app.buttons["skip"].tap()
+    let avatar = app.buttons["个人中心"]
+    XCTAssertTrue(avatar.waitForExistence(timeout: 5))
+    // Tap its physical center even if a neighboring link overlaps it.
+    avatar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+    XCTAssertTrue(app.buttons["storage"].waitForExistence(timeout: 4))
+    app.buttons["close"].tap()
+    app.buttons["dailyCollection"].tap()
+    XCTAssertTrue(app.navigationBars["每日推荐"].waitForExistence(timeout: 4))
+  }
+
   func testGuestCollections() {
     let app = launch()
     app.buttons["skip"].tap()

@@ -37,7 +37,7 @@ struct Home: View {
         VStack(alignment: .leading, spacing: Layout.sectionGap) {
           PageHeader(title: "主页", subtitle: Date.now.formatted(.dateTime.month().day()) + " · " + greeting) {
             Button { profile = true } label: {
-              AccountAvatar(side: 36).frame(width: 44, height: 44).contentShape(Circle())
+              AccountAvatar(side: 36).frame(width: 44, height: 44).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel("个人中心")
           }
           if let problem = cloud.problem {
@@ -65,6 +65,13 @@ private struct DailyShelf: View {
   @Environment(CloudConnection.self) private var cloud
   let openHeart: () -> Void
   @Environment(\.colorSchemeContrast) private var contrast
+
+  private var backdropID: Int? {
+    #if DEBUG
+      if ProcessInfo.processInfo.environment["TEST_DAILY_ARTWORK"] == "1" { return 1 }
+    #endif
+    return cloud.daily.first?.id
+  }
 
   var body: some View {
     VStack(spacing: 12) {
@@ -114,12 +121,16 @@ private struct DailyShelf: View {
         .background {
           LinearGradient(colors: [.indigo, .pink], startPoint: .topLeading, endPoint: .bottomTrailing)
             .overlay {
-              if let first = cloud.daily.first {
-                Artwork(id: first.id, radius: 0).scaledToFill().blur(radius: 28).opacity(0.78)
+              if let backdropID {
+                Artwork(id: backdropID, radius: 0).scaledToFill().blur(radius: 28).opacity(0.78)
               }
             }
             .overlay(LinearGradient(colors: [.black.opacity(contrast == .increased ? 0.86 : 0.72), .black.opacity(0.38), .clear], startPoint: .leading, endPoint: .trailing))
-        }.clipShape(.rect(cornerRadius: 24))
+            // The square cover fills a wide card and extends above it, behind the avatar.
+            .allowsHitTesting(false)
+        }
+        .clipShape(.rect(cornerRadius: 24))
+        .contentShape(.rect(cornerRadius: 24))
       }.accessibilityIdentifier("dailyCollection")
       Button(action: openHeart) {
         HStack(spacing: 13) {
