@@ -1645,10 +1645,17 @@ extension PlaybackResolverTests {
     do { _ = try await probe.block(at: 0); XCTFail("cache miss fetched audio") } catch {}
     XCTAssertEqual(AudioRangeStub.calls, 0)
     let reader = try XCTUnwrap(ListeningLoader(media, owner: "a", track: "5", session: session, cache: cache))
-    _ = try await reader.block(at: 0)
+    // Cache the full analysis window even when it spans multiple ranges.
+    var offset = 0
+    while offset < AudioRangeStub.bytes.count {
+      let bytes = try await reader.block(at: offset)
+      offset += bytes.count
+    }
+    let requests = AudioRangeStub.calls
+    XCTAssertGreaterThan(requests, 0)
     let profile = try await MixProfile.read(probe.asset, start: 0, length: 4)
     XCTAssertNotNil(profile?.gain)
-    XCTAssertEqual(AudioRangeStub.calls, 1)
+    XCTAssertEqual(AudioRangeStub.calls, requests)
     withExtendedLifetime(probe) {}
   }
 }
@@ -2255,5 +2262,61 @@ extension PlaybackResolverTests {
       XCTAssertFalse(player.playbackRequested)
       XCTAssertTrue(player.notice?.contains("实际进度") == true)
     }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testMediaLossThenResetPreservesClockAndDoesNotReplayHistory() async throws {
+    try await withPlayer { player, songs, _ in
+      player.activity.use(account: UUID().uuidString)
+      player.select(songs[0], in: songs)
+      await until(5) { player.advancing }
+      player.activity.clearPlays()
+      player.seek(5)
+      player.mediaServicesLost()
+      player.mediaServicesReset()
+      XCTAssertEqual(player.current, songs[0])
+      XCTAssertEqual(player.position, 5, accuracy: 0.1)
+      XCTAssertFalse(player.playing || player.buffering)
+      XCTAssertTrue(player.notice?.contains("音频") == true)
+      player.toggle()
+      await until(5) { player.advancing && player.position > 5 }
+      XCTAssertTrue(player.advancing)
+      XCTAssertTrue(player.activity.recentIDs.isEmpty)
+    }
+  }
+}
+
+extension PlaybackResolverTests {
+  func testRecentTrackDefersFurtherRangesUntilReused() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [AudioRangeStub.self]
+    let session = URLSession(configuration: config)
+    let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer {
+      session.invalidateAndCancel()
+      try? FileManager.default.removeItem(at: root)
+    }
+    AudioRangeStub.bytes = Data(repeating: 7, count: ListeningLoader.opening + 1024)
+    AudioRangeStub.calls = 0
+    let media = PlaybackResource(url: URL(string: "https://example.invalid/park.mp3")!, quality: .standard,
+      expiresAt: nil, isPreview: false, format: "mp3", size: AudioRangeStub.bytes.count)
+    let loader = try XCTUnwrap(ListeningLoader(media, owner: "test", track: "1",
+      session: session, cache: ListeningCache(root: root)))
+    defer { loader.cancel() }
+    loader.setParked(true)
+    let read = Task { try await loader.block(at: 0) }
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertEqual(AudioRangeStub.calls, 0)
+    loader.setParked(false)
+    let first = try await read.value
+    XCTAssertEqual(first.count, ListeningLoader.opening)
+    XCTAssertEqual(AudioRangeStub.calls, 1)
+    loader.setParked(true)
+    let discarded = Task { try await loader.block(at: ListeningLoader.opening) }
+    try await Task.sleep(for: .milliseconds(100))
+    loader.cancel()
+    do { _ = try await discarded.value; XCTFail("discarded deck requested bytes") } catch is CancellationError {}
+    XCTAssertEqual(AudioRangeStub.calls, 1)
   }
 }

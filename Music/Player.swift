@@ -1596,6 +1596,7 @@ extension EnvironmentValues {
   private func keepRecent(_ old: StreamDeck, song: Song) {
     guard old.failure == nil, old.resource != nil, song.isOnline else { return old.stop() }
     old.pause()
+    old.setParked(true)
     old.volume = 0
     if let duplicate = recent.firstIndex(where: { $0.song.id == song.id }) {
       recent.remove(at: duplicate).deck.stop()
@@ -1624,6 +1625,7 @@ extension EnvironmentValues {
       entry.deck.stop()
       return nil
     }
+    entry.deck.setParked(false)
     return entry.deck
   }
   private func dropRecent() {
@@ -1651,6 +1653,7 @@ extension EnvironmentValues {
   func accountChanged() {
     save()
     ownerRevision += 1
+    lostPlayback = nil
     OnlineCatalog.releaseCoverMemory()
     releasePlaybackCaches()
     queueUndo = nil
@@ -1731,25 +1734,45 @@ extension EnvironmentValues {
     if current.isOnline { remote.refresh(self) }
   }
 
-  func mediaServicesLost() {
-    audioState = .lost
-    observeAudio(.audio, stage: .session)
-    pauseIfPlaying()
-  }
+  @ObservationIgnored private var lostPlayback: Int?
 
-  func mediaServicesReset() {
-    audioState = .reset
-    observeAudio(.reset, stage: .session)
-    pauseIfPlaying()
-    let at = position
+  private func discardInvalidAudio() {
+    // A reset player may already report time zero. Keep the last sampled
+    // position and history state instead of reading that clock or reselecting.
+    remote.stopScan()
+    cancelRecovery()
+    cancelQualityChange()
+    playing = false
+    buffering = false
+    transition = nil
     dropRecent()
     nextDeck?.stop()
     nextDeck = nil
     deck?.stop()
     deck = nil
-    guard prepare(current, level: manualLevel) else { return }
-    seek(at)
-    show("音频服务已重置，轻点播放继续")
+    streamMedia = nil
+    save()
+  }
+
+  func mediaServicesLost() {
+    if playbackRequested { lostPlayback = current.id }
+    audioState = .lost
+    observeAudio(.audio, stage: .session)
+    discardInvalidAudio()
+  }
+
+  func mediaServicesReset() {
+    let interrupted = playbackRequested || lostPlayback == current.id
+    lostPlayback = nil
+    audioState = .reset
+    observeAudio(.reset, stage: .session)
+    discardInvalidAudio()
+    guard let replacement = makeDeck(current, level: manualLevel) else { return }
+    deck = replacement
+    applyVolume()
+    replacement.seek(position)
+    remote.refresh(self)
+    if interrupted { show("系统音频已重置，点播放从原进度继续") }
   }
 
   func foregrounded() {

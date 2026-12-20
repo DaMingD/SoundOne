@@ -193,6 +193,8 @@ import AVFoundation
     }
   }
 
+  func setParked(_ value: Bool) { loader?.setParked(value) }
+
   func pause() {
     wantsPlay = false
     startAt = currentTime
@@ -295,6 +297,7 @@ import AVFoundation
 
   /// Surfaces a failed item; called from the player's clock.
   func check(lastPosition: Double = 0) {
+    checkStart()
     let sample = currentTime
     if !wantsPlay || seeking || player.timeControlStatus != .playing || sample < lastSample {
       advancing = false
@@ -527,9 +530,32 @@ import AVFoundation
 
   private var loader: ListeningLoader? { willSet { loader?.cancel() } }
   private var nativeOnly = false
+  private weak var startingItem: AVPlayerItem?
+
+  // Only accelerate the initial, user-requested start. Leave preroll, seeks
+  // and recovery from later stalls under AVPlayer's normal buffering policy.
+  private func checkStart() {
+    guard let item = startingItem, item === player.currentItem else { return }
+    if !wantsPlay || seeking || player.timeControlStatus == .playing {
+      startingItem = nil
+      item.preferredForwardBufferDuration = 20
+      return
+    }
+    guard item.status == .readyToPlay, player.reasonForWaitingToPlay == .toMinimizeStalls else { return }
+    let now = item.currentTime().seconds
+    let buffered = item.loadedTimeRanges.contains { value in
+      let range = value.timeRangeValue
+      return range.start.seconds <= now + 0.05 && range.end.seconds - now >= 0.75
+    }
+    guard buffered || item.isPlaybackLikelyToKeepUp else { return }
+    startingItem = nil
+    player.playImmediately(atRate: 1)
+    item.preferredForwardBufferDuration = 20
+  }
+
   private func makeItem(_ media: PlaybackResource) -> AVPlayerItem {
     loader = nativeOnly ? nil : ListeningLoader(media, owner: DownloadCenter.shared.owner, track: track.id.rawID)
-    let asset = loader?.asset ?? AVURLAsset(url: media.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+    let asset = loader?.asset ?? AVURLAsset(url: media.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: media.isLocal || media.url.isFileURL || media.format?.lowercased() == "flac"])
     let item = AVPlayerItem(asset: asset)
     item.preferredForwardBufferDuration = 20
     return item
@@ -563,6 +589,8 @@ import AVFoundation
   private func attach(_ media: PlaybackResource) {
     cancelSuccessor()
     let item = makeItem(media)
+    startingItem = wantsPlay && startAt == 0 && !media.isLocal ? item : nil
+    if startingItem != nil { item.preferredForwardBufferDuration = 2 }
     observePlayback(item)
     player.replaceCurrentItem(with: item)
     seeking = startAt > 0
@@ -577,6 +605,7 @@ import AVFoundation
           self.runPendingSeek()
           return
         }
+        self.checkStart()
         guard self.preloading, !self.wantsPlay,
           self.player.status == .readyToPlay, self.player.rate == 0
         else { return }

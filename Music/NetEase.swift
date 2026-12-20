@@ -13,7 +13,7 @@ enum CloudError: LocalizedError {
   }
 }
 
-struct CloudSong: Decodable {
+struct CloudSong: Decodable, Identifiable {
   struct Artist: Decodable, Hashable {
     var id: Int64? = nil
     let name: String
@@ -409,41 +409,25 @@ final class CloudRedirect: NSObject, URLSessionTaskDelegate {
     let number = try number(id)
     if browser == nil { try await ensureSession?() }
     try Task.checkCancellation()
-    if let browser {
-      let values = try await CloudDeadline.run(.seconds(5)) { await browser.sessionValues() }
-      guard browser === self.browser else { throw CancellationError() }
+    let origin = browser
+    let values: [String: String]
+    if let origin {
+      values = try await CloudDeadline.run(.seconds(5)) { await origin.sessionValues() }
+      guard origin === browser else { throw CancellationError() }
       guard values["MUSIC_U"] != nil else { throw ServiceError.invalidSession }
-      if let n = Int64(number) {
-        // Exactly one request per call, so one resolver fetch is one network attempt.
-        // There is no automatic step down to another level: an empty answer can just as well
-        // mean no rights for this account, and nothing in the reply says a level is unsupported.
-        // The listener can still choose another level by hand.
-        let level = levels.first ?? "exhigh"
-        try Task.checkCancellation()
-        let bytes = try await send(
-          "/api/song/enhance/player/url/v1",
-          ["ids": "[\(n)]", "level": level, "encodeType": "flac"], values)
-        guard browser === self.browser else { throw CancellationError() }
-        try check(bytes)
-        // `decode` also reports a refusal or other non-success code on the song's own entry.
-        guard let source = try CloudSongURL.decode(bytes, id: n) else {
-          loginLog.info("song url none for signed session")
-          throw CloudError.noAudio
-        }
-        loginLog.info(
-          "song url level \(source.level ?? "-", privacy: .public) trial \(source.isTrial, privacy: .public)")
-        return source.resource()
-      }
-      throw ServiceError.wrongSource
+    } else {
+      values = [:]
     }
-    let endpoint = url("song/media/outer/url", ["id": number])
-    let (_, response) = try await session.data(from: endpoint)
-    guard browser == nil else { throw CancellationError() }
-    if let status = (response as? HTTPURLResponse)?.statusCode, status >= 400 { throw LoginIssue.http(status) }
-    guard let http = response as? HTTPURLResponse, (300..<400).contains(http.statusCode),
-      let location = http.value(forHTTPHeaderField: "Location"), let raw = URL(string: location),
-      let media = CloudRedirect.allowed(raw)
-    else { throw CloudError.noAudio }
-    return PlaybackResource(url: media, quality: .unknown, expiresAt: nil, isPreview: false)
+    // The same single request returns size, format, expiry and preview status
+    // for public tracks too, allowing bounded range playback without a redirect.
+    guard let n = Int64(number) else { throw ServiceError.wrongSource }
+    try Task.checkCancellation()
+    let bytes = try await send("/api/song/enhance/player/url/v1",
+      ["ids": "[\(n)]", "level": levels.first ?? "exhigh", "encodeType": "flac"], values)
+    try Task.checkCancellation()
+    guard origin === browser else { throw CancellationError() }
+    try check(bytes)
+    guard let source = try CloudSongURL.decode(bytes, id: n) else { throw CloudError.noAudio }
+    return source.resource()
   }
 }

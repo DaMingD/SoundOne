@@ -26,14 +26,23 @@ import SwiftUI
   private(set) var loadingMore = false
   private(set) var moreFailure: String?
   private var generation = 0
+  private(set) var localFallback = false
+  private struct Recent {
+    let term: String
+    let page: CloudService.SearchPage
+    let expires: ContinuousClock.Instant
+  }
+  private var recent: [Recent] = []
 
   func needsRetry(_ input: Request) -> Bool {
     guard input == request else { return false }
-    return failure != nil || page?.count == 0 || page?.unavailable.isEmpty == false
+    return localFallback || failure != nil || page?.count == 0 || page?.unavailable.isEmpty == false
   }
 
   private func message(_ error: Error) -> String {
     switch error {
+    case LoginIssue.server(405), LoginIssue.http(405):
+      return "网易云暂未接受搜索请求（405），请稍后再试。"
     case let issue as LoginIssue: return issue.localizedDescription
     case ServiceError.invalidSession: return "网易云登录已过期，请重新登录。"
     case is URLError: return "网络连接失败，请检查网络后重试。"
@@ -41,22 +50,52 @@ import SwiftUI
     }
   }
 
-  func load(_ input: Request, fetch: () async throws -> CloudService.SearchPage) async {
+  func load(_ input: Request, local: () -> [Song] = { [] }, fetch: () async throws -> CloudService.SearchPage) async {
     if request == input, page != nil { return }
     generation += 1
     let token = generation
+    let retrying = request?.term == input.term && input.retry != request?.retry
+    if input.owner != request?.owner { recent.removeAll() }
+    localFallback = false
     request = input
     page = nil
     failure = nil
     loadingMore = false
     moreFailure = nil
     guard !input.term.isEmpty else { return }
+    recent.removeAll { $0.expires <= .now }
+    if input.category == "综合", !retrying, let hit = recent.first(where: { $0.term == input.term }) {
+      page = hit.page
+      return
+    }
     do {
       let value = try await fetch()
       guard token == generation, !Task.isCancelled else { return }
       page = value
+      if input.category == "综合", value.count > 0, value.unavailable.isEmpty {
+        recent.removeAll { $0.term == input.term }
+        recent.insert(Recent(term: input.term, page: value, expires: .now.advanced(by: .seconds(90))), at: 0)
+        recent = Array(recent.prefix(8))
+      }
     } catch {
       guard token == generation, !Task.isCancelled else { return }
+      switch error {
+      case LoginIssue.http(405), LoginIssue.server(405):
+        if input.category == "综合" || input.category == "歌曲" {
+          let words = input.term.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+          var ids = Set<Int>()
+          let hits = local().filter { song in
+            words.allSatisfy { (song.title + " " + song.artist).localizedCaseInsensitiveContains($0) }
+              && ids.insert(song.id).inserted
+          }.compactMap(\.remote).prefix(30)
+          if !hits.isEmpty {
+            localFallback = true
+            page = .init(songs: SongSearchOrder.ranked(Array(hits), term: input.term), more: false)
+            return
+          }
+        }
+      default: break
+      }
       failure = message(error)
     }
   }
@@ -214,7 +253,7 @@ struct MusicSearch: View {
       }.padding(.top, 14).padding(.bottom, 28)
     }.scrollDismissesKeyboard(.immediately).toolbar(.hidden, for: .navigationBar)
       .environment(\.queueSource, key.isEmpty ? "搜索" : "搜索 · " + key)
-      .task { await loadHot() }
+      .task(id: key.isEmpty) { if key.isEmpty { await loadHot() } }
       .task(id: focused ? key : "") {
         hints = []
         let term = key
@@ -226,8 +265,10 @@ struct MusicSearch: View {
       }
       .task(id: input) {
         let request = input
-        await resultsState.load(request) {
-          try await Task.sleep(for: .milliseconds(350))
+        await resultsState.load(request, local: {
+          player.queue + player.activity.recent + player.likedSongs
+        }) {
+          if focused { try await Task.sleep(for: .milliseconds(550)) }
           return try await search(request.term, request.category)
         }
       }
@@ -318,7 +359,11 @@ struct MusicSearch: View {
       }.frame(maxWidth: .infinity).padding(.top, 40)
     } else if let result = resultsState.page {
       let songs = hqOnly ? resultsState.lossless : resultsState.songs
-      if !result.unavailable.isEmpty {
+      if resultsState.localFallback {
+        RetryBanner(message: "网易云搜索暂不可用（405），先显示本机匹配的歌曲。") {
+          retry += 1
+        }.padding(.horizontal, Layout.margin)
+      } else if !result.unavailable.isEmpty {
         RetryBanner(message: result.unavailable.joined(separator: "、") + "暂未加载") {
           retry += 1
         }.padding(.horizontal, Layout.margin)

@@ -125,13 +125,26 @@ actor ListeningCache {
 /// Feed AVFoundation the same bytes we save. No second download, including during seeks.
 @MainActor final class ListeningLoader: NSObject, @preconcurrency AVAssetResourceLoaderDelegate {
   static let block = 512 * 1024
-  static let opening = 128 * 1024
+  static let opening = 64 * 1024
   static func start(for offset: Int) -> Int {
     offset < opening ? 0 : opening + (offset - opening) / block * block
+  }
+  // A retained, paused deck may still receive requests for the whole file.
+  // Finish any in-flight block, but leave bandwidth for the newly selected song.
+  private var parked = false
+  private var waiting = [CheckedContinuation<Void, Never>]()
+  func setParked(_ value: Bool) {
+    parked = value
+    if !value {
+      let readers = waiting
+      waiting.removeAll()
+      for reader in readers { reader.resume() }
+    }
   }
   func cancel() {
     for task in pending.values { task.cancel() }
     pending.removeAll()
+    setParked(false)
     for task in jobs.values { task.cancel() }
     jobs.removeAll()
   }
@@ -170,7 +183,7 @@ actor ListeningCache {
     url = media.url
     // Only reuse blocks for the exact resource returned by the normal playback resolver.
     key = ListeningCache.digest("\(track)|\(media.level ?? ext)|\(size)|\(media.url.absoluteString)")
-    asset = AVURLAsset(url: proxy, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+    asset = AVURLAsset(url: proxy, options: [AVURLAssetPreferPreciseDurationAndTimingKey: ext == "flac"])
     super.init()
     asset.resourceLoader.setDelegate(self, queue: .main)
   }
@@ -225,6 +238,10 @@ actor ListeningCache {
     if let bytes = await cache.read(owner, .audio, key: name), bytes.count == end-start { return bytes }
     try Task.checkCancellation()
     guard !cacheOnly else { throw URLError(.resourceUnavailable) }
+    while parked {
+      await withCheckedContinuation { waiting.append($0) }
+      try Task.checkCancellation()
+    }
     var request = URLRequest(url: url)
     request.setValue("bytes=\(start)-\(end-1)", forHTTPHeaderField: "Range")
     request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")

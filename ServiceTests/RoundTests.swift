@@ -2106,3 +2106,50 @@ extension RoundTests {
     try await checkColor(green: false)
   }
 }
+
+extension RoundTests {
+  func testCombinedSearchDecodesOverviewAndRejects405() throws {
+    let service = CloudService()
+    let data = Data("""
+    {"code":200,"result":{"code":200,
+      "song":{"songs":[{"id":5,"name":"龙的传人","mv":123,"ar":[{"id":7,"name":"李建复"}]},
+                       {"id":5,"name":"龙的传人"},{"id":"bad"}]},
+      "album":{"albums":[{"id":6,"name":"专辑"}]},
+      "artist":{"artists":[{"id":7,"name":"李建复"}]},
+      "playList":{"playLists":[{"id":8,"name":"歌单"}]}}}
+    """.utf8)
+    let page = try service.decodeCombinedSearch(data, term: "龙的传人")
+    XCTAssertEqual(page.songs.map(\.artist), ["李建复"])
+    XCTAssertEqual(page.artists.map(\.id), [7])
+    XCTAssertEqual(page.albums.map(\.id), [6])
+    XCTAssertEqual(page.lists.map(\.id), [8])
+    XCTAssertEqual(page.mvs.map(\.id), [123])
+    for json in [#"{"code":405}"#, #"{"code":200,"result":{"code":405}}"#] {
+      XCTAssertThrowsError(try service.decodeCombinedSearch(Data(json.utf8), term: "龙的传人")) {
+        guard case LoginIssue.server(405) = $0 else { return XCTFail("错误码丢失") }
+      }
+    }
+  }
+
+  func testSearch405KeepsLocalHitsAndScopesRecentResults() async throws {
+    let state = SearchResults()
+    let input = SearchResults.Request(term: "龙的传人", category: "综合", owner: "a", retry: 0)
+    let song = try XCTUnwrap(OnlineCatalog.shared.song(for: MusicTrack(id: track("dragon-local").id,
+      title: input.term, artist: "演唱者", album: nil, artwork: nil, durationMS: nil, isrc: nil)))
+    await state.load(input, local: { [song, song] }) { throw LoginIssue.server(405) }
+    XCTAssertTrue(state.needsRetry(input))
+    XCTAssertTrue(state.localFallback)
+    XCTAssertEqual(state.songs, [song])
+    let retry = SearchResults.Request(term: input.term, category: "综合", owner: "a", retry: 1)
+    await state.load(retry) { .init(songs: [track("online")]) }
+    XCTAssertFalse(state.localFallback)
+    await state.load(.init(term: "", category: "综合", owner: "a", retry: 1)) { .init() }
+    await state.load(retry) { XCTFail("已有本账号的结果"); return .init() }
+    XCTAssertEqual(state.page?.songs.first?.id.rawID, "online")
+    await state.load(.init(term: input.term, category: "综合", owner: "b", retry: 0)) {
+      throw LoginIssue.http(405)
+    }
+    XCTAssertTrue(state.failure?.contains("405") == true)
+    XCTAssertTrue(state.songs.isEmpty)
+  }
+}

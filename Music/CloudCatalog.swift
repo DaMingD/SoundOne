@@ -218,24 +218,51 @@ extension CloudService {
     current.more = next.more && current.idlePages < 3
   }
 
+  /// The overview is one request. Individual tabs still fetch complete, paged results.
   func combinedSearch(_ term: String) async throws -> SearchPage {
-    async let songs = searchPage(term, .songs, offset: 0, limit: 20)
-    async let artists = try? searchPage(term, .artists, offset: 0, limit: 2)
-    async let albums = try? searchPage(term, .albums, offset: 0, limit: 12)
-    async let lists = try? searchPage(term, .lists, offset: 0, limit: 12)
-    async let mvs = try? searchPage(term, .mvs, offset: 0, limit: 6)
-    var all = CloudService.SearchPage()
-    var songError: Error?
-    do { all = try await songs } catch {
-      songError = error
-      all.unavailable.append("歌曲")
+    let bytes = try await signed("/api/search/get",
+      ["s": term, "type": 1018, "limit": 20, "offset": 0], needsLogin: false)
+    return try decodeCombinedSearch(bytes, term: term)
+  }
+
+  func decodeCombinedSearch(_ bytes: Data, term: String) throws -> SearchPage {
+    try check(bytes)
+    guard let reply = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+          let result = reply["result"] as? [String: Any] else { throw CloudError.response }
+    if let code = result["code"] as? Int, code != 200 { throw LoginIssue.server(code) }
+    var page = SearchPage(more: false)
+    var recognized = false
+    let decoder = JSONDecoder()
+    func rows<T: Decodable & Identifiable>(_ group: String, _ field: String, _ label: String) -> [T] {
+      guard let section = result[group] as? [String: Any] else { return [] }
+      guard let items = section[field] as? [Any] else {
+        page.unavailable.append(label)
+        return []
+      }
+      recognized = true
+      var seen = Set<T.ID>()
+      let decoded = items.compactMap { item -> T? in
+        guard let object = item as? [String: Any],
+              let data = try? JSONSerialization.data(withJSONObject: object),
+              let value = try? decoder.decode(T.self, from: data), seen.insert(value.id).inserted else { return nil }
+        return value
+      }
+      if decoded.isEmpty && !items.isEmpty { page.unavailable.append(label) }
+      return decoded
     }
-    if let value = await artists { all.artists = value.artists } else { all.unavailable.append("艺人") }
-    if let value = await albums { all.albums = value.albums } else { all.unavailable.append("专辑") }
-    if let value = await lists { all.lists = value.lists } else { all.unavailable.append("歌单") }
-    if let value = await mvs { all.mvs = value.mvs } else { all.unavailable.append("MV") }
-    if all.count == 0, let songError { throw songError }
-    return all
+    let songs: [CloudSong] = rows("song", "songs", "歌曲")
+    page.songs = SongSearchOrder.ranked(songs.map(\.track), term: term)
+    page.artists = rows("artist", "artists", "艺人")
+    page.albums = rows("album", "albums", "专辑")
+    page.lists = rows("playList", "playLists", "歌单")
+    var seen = Set<Int64>()
+    page.mvs = page.songs.compactMap { song in
+      guard let id = song.mvID, seen.insert(id).inserted else { return nil }
+      return CloudMV(id: id, name: song.title, artistName: song.artist, cover: song.artwork?.absoluteString)
+    }
+    guard recognized || (result["order"] as? [String])?.isEmpty == true else { throw CloudError.response }
+    if page.count == 0 && !page.unavailable.isEmpty { throw CloudError.response }
+    return page
   }
 
   /// One page of search results of a kind, with the total NetEase reports.

@@ -312,3 +312,45 @@ extension RoundLiveTests {
     }
   }
 }
+
+extension RoundLiveTests {
+  func testCombinedSearchSongTitle() async throws {
+    let page = try await CloudService().combinedSearch("龙的传人")
+    XCTAssertTrue(page.songs.contains { $0.title.contains("龙的传人") })
+  }
+
+  func testPublicTrackStartupAndProgress() async throws {
+    let prefs = UserDefaults.musicPreferences
+    let prior = prefs.object(forKey: "quality.wifi")
+    defer { prefs.set(prior, forKey: "quality.wifi") }
+    prefs.set("standard", forKey: "quality.wifi")
+    let suite = "StartupTests." + UUID().uuidString
+    let temporary = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { temporary.removePersistentDomain(forName: suite) }
+    let player = Player(prefs: temporary)
+    player.volume = 0
+    defer { player.pauseIfPlaying() }
+    let service = player.cloud.service
+    let tracks = try await service.searchPage("Pianoboy", .songs, offset: 0, limit: 10).songs
+    let songs = OnlineCatalog.shared.songs(for: tracks.filter { $0.unplayable == nil })
+    guard songs.count >= 3 else { throw XCTSkip("公开可播曲目不足") }
+    for song in songs.prefix(3) {
+      let start = ContinuousClock.now
+      player.select(song, in: [song])
+      var link: Duration?
+      for _ in 0..<400 {
+        if player.streamMedia != nil && link == nil { link = start.duration(to: .now) }
+        if player.advancing || player.problem != nil { break }
+        try await Task.sleep(for: .milliseconds(50))
+      }
+      print("TAP", song.title, "link", link ?? .zero, "clock", start.duration(to: .now),
+            "ok", player.advancing, player.streamMedia?.level ?? "-")
+      guard player.advancing else { return XCTFail("公开曲目未起播") }
+      let pos = player.position
+      try await Task.sleep(for: .seconds(4))
+      let progress = player.position - pos
+      print("CONTINUED", song.title, progress)
+      XCTAssertGreaterThan(progress, 3.4)
+    }
+  }
+}
