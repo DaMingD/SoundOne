@@ -49,6 +49,8 @@ struct MusicTrack: Identifiable, Hashable, Codable, Sendable {
   /// Why the track cannot play for this account, when NetEase says so.
   var unplayable: String? = nil
   var genre: String? = nil
+  var originCoverType: Int? = nil
+  var originalSongID: Int64? = nil
 }
 
 extension MusicTrack {
@@ -84,6 +86,8 @@ extension MusicTrack {
     t.maxLevel = maxLevel ?? old.maxLevel
     t.unplayable = unplayable ?? old.unplayable
     t.genre = genre ?? old.genre
+    t.originCoverType = originCoverType ?? old.originCoverType
+    t.originalSongID = originalSongID ?? old.originalSongID
     return t
   }
 }

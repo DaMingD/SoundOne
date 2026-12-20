@@ -35,15 +35,21 @@ struct CloudSong: Decodable {
   let mv: Int64?
   let alias: [String]?
   let translations: [String]?
+  private struct Original: Decodable { let songId: Int64 }
+  let originCoverType: Int?
+  let originalSongID: Int64?
   /// Some routes (daily picks, playlists) embed the account's playability per song.
   let privilege: CloudPrivilege?
   // Newer routes use short keys (ar, al, dt) for the same fields.
   private enum Keys: String, CodingKey {
+    case originCoverType, originSongSimpleData
     case id, name, artists, album, duration, ar, al, dt, no, cd, publishTime, fee, mv, mvid, alia,
       alias, tns, transNames, position, disc, privilege
   }
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: Keys.self)
+    originCoverType = try? c.decode(Int.self, forKey: .originCoverType)
+    originalSongID = try? c.decode(Original.self, forKey: .originSongSimpleData).songId
     id = try c.decode(Int64.self, forKey: .id)
     name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
     artists =
@@ -86,6 +92,8 @@ struct CloudSong: Decodable {
     t.mvID = mv
     t.aliases = alias.flatMap { $0.isEmpty ? nil : $0 }
     t.translated = translations?.first
+    t.originCoverType = originCoverType
+    t.originalSongID = originalSongID
     return privilege.map { $0.apply(t) } ?? t
   }
 }

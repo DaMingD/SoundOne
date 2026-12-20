@@ -27,6 +27,20 @@ import SwiftUI
   private(set) var moreFailure: String?
   private var generation = 0
 
+  func needsRetry(_ input: Request) -> Bool {
+    guard input == request else { return false }
+    return failure != nil || page?.count == 0 || page?.unavailable.isEmpty == false
+  }
+
+  private func message(_ error: Error) -> String {
+    switch error {
+    case let issue as LoginIssue: return issue.localizedDescription
+    case ServiceError.invalidSession: return "网易云登录已过期，请重新登录。"
+    case is URLError: return "网络连接失败，请检查网络后重试。"
+    default: return "网易云暂时无法返回搜索结果，请稍后重试。"
+    }
+  }
+
   func load(_ input: Request, fetch: () async throws -> CloudService.SearchPage) async {
     if request == input, page != nil { return }
     generation += 1
@@ -43,7 +57,7 @@ import SwiftUI
       page = value
     } catch {
       guard token == generation, !Task.isCancelled else { return }
-      failure = StreamDeck.describe(error)
+      failure = message(error)
     }
   }
 
@@ -60,7 +74,7 @@ import SwiftUI
       page = current
     } catch {
       guard token == generation, !Task.isCancelled else { return }
-      moreFailure = StreamDeck.describe(error)
+      moreFailure = message(error)
     }
   }
 }
@@ -119,6 +133,7 @@ struct MusicSearch: View {
     focused = false
   }
   private func choose(_ value: String) {
+    if value == key, category == "综合", resultsState.needsRetry(input) { retry += 1 }
     query = value
     focused = false
     category = "综合"
@@ -129,23 +144,7 @@ struct MusicSearch: View {
   private func search(_ term: String, _ category: String) async throws -> CloudService.SearchPage {
     let service = player.cloud.service
     if let kind = type(category) { return try await service.searchPage(term, kind, offset: 0) }
-    async let songs = service.searchPage(term, .songs, offset: 0, limit: 20)
-    async let artists = try? service.searchPage(term, .artists, offset: 0, limit: 2)
-    async let albums = try? service.searchPage(term, .albums, offset: 0, limit: 12)
-    async let lists = try? service.searchPage(term, .lists, offset: 0, limit: 12)
-    async let mvs = try? service.searchPage(term, .mvs, offset: 0, limit: 6)
-    var all = CloudService.SearchPage()
-    var songError: Error?
-    do { all = try await songs } catch {
-      songError = error
-      all.unavailable.append("歌曲")
-    }
-    if let value = await artists { all.artists = value.artists } else { all.unavailable.append("艺人") }
-    if let value = await albums { all.albums = value.albums } else { all.unavailable.append("专辑") }
-    if let value = await lists { all.lists = value.lists } else { all.unavailable.append("歌单") }
-    if let value = await mvs { all.mvs = value.mvs } else { all.unavailable.append("MV") }
-    if all.count == 0, let songError { throw songError }
-    return all
+    return try await service.combinedSearch(term)
   }
 
   private func loadMore() async {
@@ -167,7 +166,10 @@ struct MusicSearch: View {
             }
           }
           CatalogField(prompt: "歌曲、艺人、专辑或歌单", identifier: "searchInput", query: $query,
-                       focus: $focused, clear: { category = "综合" }, submit: commit)
+                       focus: $focused, clear: { category = "综合" }, submit: {
+                         if resultsState.needsRetry(input) { retry += 1 }
+                         commit()
+                       })
         }
         if key.isEmpty {
           if !player.activity.searches.isEmpty { history }
@@ -321,7 +323,13 @@ struct MusicSearch: View {
           retry += 1
         }.padding(.horizontal, Layout.margin)
       } else if result.count == 0 {
-        ContentUnavailableView.search(text: key).padding(.top, 40)
+        ContentUnavailableView {
+          Label("未找到“\(key)”的相关结果", systemImage: "magnifyingglass")
+        } description: {
+          Text("检查拼写或尝试其他搜索词。")
+        } actions: {
+          Button("重新搜索") { retry += 1 }
+        }.frame(maxWidth: .infinity).padding(.top, 40)
       }
       if shows("艺人") && !result.artists.isEmpty {
         VStack(alignment: .leading, spacing: 12) {

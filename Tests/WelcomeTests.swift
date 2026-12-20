@@ -154,8 +154,7 @@ extension WelcomeTests {
     let mix = app.buttons["AutoMix"]
     for _ in 0..<3 where !mix.isHittable { app.swipeUp() }
     XCTAssertTrue(mix.isHittable)
-    mix.tap()
-    XCTAssertTrue(mix.isSelected)
+    XCTAssertTrue(mix.isSelected, "未设置歌曲衔接时应默认选中 AutoMix")
     XCTAssertTrue(app.sliders["fadeSeconds"].exists)
     XCTAssertTrue(app.staticTexts["最长渐变时间"].exists)
     snapshot("AutoMix", app)
@@ -395,5 +394,41 @@ extension WelcomeTests {
     jobs.tap()
     XCTAssertTrue(app.staticTexts["没有下载任务"].waitForExistence(timeout: 4))
     XCTAssertTrue(app.switches["仅在 Wi-Fi 下下载"].firstMatch.exists)
+  }
+}
+
+extension WelcomeTests {
+  func testArtistHeaderScroll() {
+    continueAfterFailure = false
+    for (term, name, theme) in [("涅槃", "Nirvana", "1"), ("陈奕迅", "陈奕迅", "2"), ("林肯公园", "Linkin Park", "1")] {
+      let app = XCUIApplication()
+      app.launchEnvironment["MUSIC_TEST_SUITE"] = "MusicUITest." + UUID().uuidString
+      app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
+                             "-previewTab", "4", "-previewSearch", term, "-theme", theme]
+      app.launch()
+      app.buttons["skip"].tap()
+      let artist = app.buttons["artist-" + name]
+      XCTAssertTrue(artist.waitForExistence(timeout: 25))
+      artist.tap()
+      let hot = app.buttons["artistTab-热门"]
+      XCTAssertTrue(hot.waitForExistence(timeout: 20))
+      XCTAssertTrue(app.buttons["playAll"].waitForExistence(timeout: 15))
+      let initialY = hot.frame.minY
+      snapshot(name + "-top", app)
+      let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.51, dy: 0.76))
+      let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.51, dy: 0.62))
+      start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.35)
+      XCTAssertLessThan(hot.frame.minY, initialY - 50)
+      snapshot(name + "-scroll", app)
+      XCTAssertFalse(app.navigationBars.staticTexts[name].exists)
+      XCTAssertTrue(hot.isHittable)
+      app.buttons["artistTab-全部歌曲"].tap()
+      XCTAssertTrue(app.buttons["最热"].waitForExistence(timeout: 5))
+      hot.tap()
+      XCTAssertTrue(app.buttons["playAll"].waitForExistence(timeout: 10))
+      app.swipeUp()
+      XCTAssertTrue(app.navigationBars.staticTexts[name].waitForExistence(timeout: 4))
+      app.terminate()
+    }
   }
 }

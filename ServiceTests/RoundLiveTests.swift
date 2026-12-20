@@ -300,3 +300,15 @@ extension RoundLiveTests {
     XCTAssertFalse(Set(next.map(\.id)).subtracting(first.map(\.id)).isEmpty)
   }
 }
+
+extension RoundLiveTests {
+  func testCombinedSearchByChineseBandName() async throws {
+    let service = CloudService()
+    for (term, artist) in [("枪花", "Guns N' Roses"), ("涅槃", "Nirvana")] {
+      let page = try await service.combinedSearch(term)
+      print("LIVE", term, page.songs.count, page.artists.map(\.name), page.unavailable)
+      XCTAssertTrue(page.artists.contains { $0.name == artist })
+      XCTAssertFalse(page.songs.isEmpty)
+    }
+  }
+}

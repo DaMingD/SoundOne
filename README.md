@@ -14,7 +14,7 @@
 <p>
   <img src="https://img.shields.io/badge/Platform-iOS%2026%2B-000000?style=flat-square&logo=apple&logoColor=white" alt="Platform iOS 26+" />
   <img src="https://img.shields.io/badge/SwiftUI-Native-F05138?style=flat-square&logo=swift&logoColor=white" alt="SwiftUI" />
-  <img src="https://img.shields.io/badge/Version-0.1.15-FA2D48?style=flat-square" alt="Version 0.1.15" />
+  <img src="https://img.shields.io/badge/Version-0.1.16-FA2D48?style=flat-square" alt="Version 0.1.16" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square" alt="License GPL-3.0" /></a>
 </p>
 

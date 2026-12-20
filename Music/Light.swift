@@ -7,16 +7,22 @@ struct CoverLight: View {
   @Environment(\.scenePhase) private var phase
   private var animate: Bool { playing && !reduce && phase == .active }
   @State private var drift = false
-  @State private var outgoing: Int?
+  private struct Request: Equatable {
+    let id: Int
+    let active: Bool
+  }
+  // NSCache can be purged while the phone is locked. Retain only the visible
+  // artwork and, briefly, the image fading out during a track transition.
+  @State private var loaded: (id: Int, image: UIImage)?
+  @State private var outgoing: UIImage?
   @State private var mix = 0.0
-  /// Bumps when an online cover arrives, so the backdrop redraws with it.
-  @State private var arrived = 0
-  private func light(_ art: Int, _ w: CGFloat, _ h: CGFloat) -> some View {
-    Image(uiImage: OnlineCatalog.cachedImage(art) ?? UIImage()).resizable().scaledToFill()
-      .id(arrived)
+
+  private func light(_ image: UIImage, _ w: CGFloat, _ h: CGFloat) -> some View {
+    Image(uiImage: image).resizable().scaledToFill()
       .frame(width: w, height: h).clipped()
       .saturation(1.32).blur(radius: 25, opaque: true)
       .drawingGroup(opaque: true)
+      .id(phase == .active)
       .scaleEffect(drift ? 1.17 : 1.08)
       .offset(x: drift ? -w * 0.05 : w * 0.02, y: drift ? h * 0.02 : -h * 0.02)
       .overlay {
@@ -32,8 +38,12 @@ struct CoverLight: View {
       let w = g.size.width
       let h = g.size.height
       ZStack {
-        Color.black
-        light(id, w, h)
+        LinearGradient(colors: [Color(red: 0.31, green: 0.29, blue: 0.42),
+                                Color(red: 0.12, green: 0.14, blue: 0.2)],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+        if let image = loaded?.id == id ? loaded?.image : OnlineCatalog.cachedImage(id) {
+          light(image, w, h)
+        }
         if let outgoing {
           light(outgoing, w, h).opacity(mix).transition(.identity)
         }
@@ -47,20 +57,22 @@ struct CoverLight: View {
           ], startPoint: .top, endPoint: .bottom)
       }.frame(width: w, height: h).clipped()
         .onChange(of: id) { old, new in
-          guard !reduce else {
+          let previous = loaded?.id == old ? loaded?.image : OnlineCatalog.cachedImage(old)
+          if loaded?.id != new { loaded = nil }
+          guard !reduce, phase == .active, let previous else {
             outgoing = nil
             return
           }
           var immediate = Transaction()
           immediate.disablesAnimations = true
           withTransaction(immediate) {
-            outgoing = old
+            outgoing = previous
             mix = 1
           }
           withAnimation(.easeOut(duration: 0.48)) {
             mix = 0
           } completion: {
-            if outgoing == old && mix == 0 { outgoing = nil }
+            if outgoing === previous && mix == 0 { outgoing = nil }
           }
         }
         .task(id: animate) {
@@ -71,14 +83,19 @@ struct CoverLight: View {
           }
         }
     }.ignoresSafeArea().allowsHitTesting(false)
-    .task(id: id) {
-      guard id < 0, OnlineCatalog.cachedImage(id) == nil else { return }
+    .task(id: Request(id: id, active: phase == .active)) {
+      guard phase == .active, loaded?.id != id else { return }
+      if let image = OnlineCatalog.cachedImage(id) {
+        loaded = (id, image)
+        return
+      }
+      guard id < 0 else { return }
       for attempt in 0..<4 {
         if attempt > 0 {
           do { try await Task.sleep(for: .seconds(2)) } catch { return }
         }
-        if await OnlineCatalog.shared.loadImage(id) != nil {
-          arrived += 1
+        if let image = await OnlineCatalog.shared.loadImage(id), !Task.isCancelled {
+          loaded = (id, image)
           return
         }
       }

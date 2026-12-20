@@ -218,8 +218,37 @@ extension CloudService {
     current.more = next.more && current.idlePages < 3
   }
 
+  func combinedSearch(_ term: String) async throws -> SearchPage {
+    async let songs = searchPage(term, .songs, offset: 0, limit: 20)
+    async let artists = try? searchPage(term, .artists, offset: 0, limit: 2)
+    async let albums = try? searchPage(term, .albums, offset: 0, limit: 12)
+    async let lists = try? searchPage(term, .lists, offset: 0, limit: 12)
+    async let mvs = try? searchPage(term, .mvs, offset: 0, limit: 6)
+    var all = CloudService.SearchPage()
+    var songError: Error?
+    do { all = try await songs } catch {
+      songError = error
+      all.unavailable.append("歌曲")
+    }
+    if let value = await artists { all.artists = value.artists } else { all.unavailable.append("艺人") }
+    if let value = await albums { all.albums = value.albums } else { all.unavailable.append("专辑") }
+    if let value = await lists { all.lists = value.lists } else { all.unavailable.append("歌单") }
+    if let value = await mvs { all.mvs = value.mvs } else { all.unavailable.append("MV") }
+    if all.count == 0, let songError { throw songError }
+    return all
+  }
+
   /// One page of search results of a kind, with the total NetEase reports.
   func searchPage(_ term: String, _ type: SearchType, offset: Int, limit: Int = 30) async throws -> SearchPage {
+    let bytes = try await signed(
+      "/api/search/get", ["s": term, "type": type.rawValue, "limit": limit, "offset": offset],
+      needsLogin: false)
+    return try await decodeSearchPage(bytes, term: term, type: type, offset: offset) { try await self.songs($0) }
+  }
+
+  func decodeSearchPage(_ bytes: Data, term: String, type: SearchType, offset: Int,
+                        details: ([Int64]) async throws -> [MusicTrack]) async throws -> SearchPage {
+    try check(bytes)
     struct Reply: Decodable {
       struct Result: Decodable {
         let songs: [CloudSong]?
@@ -239,20 +268,20 @@ extension CloudService {
       }
       let result: Result?
     }
-    let bytes = try await signed(
-      "/api/search/get", ["s": term, "type": type.rawValue, "limit": limit, "offset": offset],
-      needsLogin: false)
-    let r = try JSONDecoder().decode(Reply.self, from: bytes).result
+    guard let r = try JSONDecoder().decode(Reply.self, from: bytes).result else { throw CloudError.response }
     var page = SearchPage()
-    page.albums = r?.albums ?? []
-    page.artists = r?.artists ?? []
-    page.lists = r?.playlists ?? []
-    page.mvs = r?.mvs ?? []
-    page.users = r?.userprofiles ?? []
-    page.radios = r?.djRadios ?? []
-    let raw = r?.songs ?? []
+    page.albums = r.albums ?? []
+    page.artists = r.artists ?? []
+    page.lists = r.playlists ?? []
+    page.mvs = r.mvs ?? []
+    page.users = r.userprofiles ?? []
+    page.radios = r.djRadios ?? []
+    let raw = r.songs ?? []
     if !raw.isEmpty {
-      let detailed = (try? await songs(raw.map(\.id))) ?? raw.map(\.track)
+      let enriched = (try? await details(raw.map(\.id))) ?? []
+      try Task.checkCancellation()
+      let tracks = Dictionary(enriched.map { ($0.id.rawID, $0) }, uniquingKeysWith: { first, _ in first })
+      let detailed = raw.map { tracks[String($0.id)] ?? $0.track }
       if type == .lyrics {
         let byID = Dictionary(detailed.map { ($0.id.rawID, $0) }, uniquingKeysWith: { a, _ in a })
         let hits = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any]
@@ -265,22 +294,70 @@ extension CloudService {
           return LyricHit(track: track, lines: Self.matchingLines(cleaned, term: term))
         }
       } else {
-        page.songs = detailed
+        page.songs = SongSearchOrder.ranked(detailed, term: term)
       }
     }
     switch type {
-    case .songs, .lyrics: page.total = r?.songCount
-    case .albums: page.total = r?.albumCount
-    case .artists: page.total = r?.artistCount
-    case .lists: page.total = r?.playlistCount
-    case .mvs: page.total = r?.mvCount
-    case .users: page.total = r?.userprofileCount
-    case .radios: page.total = r?.djRadiosCount
+    case .songs, .lyrics: page.total = r.songCount
+    case .albums: page.total = r.albumCount
+    case .artists: page.total = r.artistCount
+    case .lists: page.total = r.playlistCount
+    case .mvs: page.total = r.mvCount
+    case .users: page.total = r.userprofileCount
+    case .radios: page.total = r.djRadiosCount
     }
-    let rawCount = [r?.songs?.count, r?.albums?.count, r?.artists?.count, r?.playlists?.count, r?.mvs?.count,
-                    r?.userprofiles?.count, r?.djRadios?.count].compactMap { $0 }.max() ?? 0
+    let rawCount = [r.songs?.count, r.albums?.count, r.artists?.count, r.playlists?.count, r.mvs?.count,
+                    r.userprofiles?.count, r.djRadios?.count].compactMap { $0 }.max() ?? 0
+    if rawCount == 0, page.total != 0, offset == 0 { throw CloudError.response }
     page.cursor = offset + rawCount
     page.more = rawCount > 0 && (page.total.map { page.cursor < $0 } ?? true)
     return page
+  }
+}
+
+/// Only re-order strong title matches within the current page. The service's
+/// relevance order breaks ties and remains untouched for artist-only queries.
+enum SongSearchOrder {
+  private static func key(_ text: String) -> String {
+    text.folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+      .filter { $0.isLetter || $0.isNumber }
+  }
+
+  static func ranked(_ tracks: [MusicTrack], term: String) -> [MusicTrack] {
+    let query = key(term)
+    guard !query.isEmpty, tracks.count > 1 else { return tracks }
+    let variants = ["live", "现场", "演唱会", "翻唱", "cover", "伴奏", "instrumental", "remix",
+                    "混音", "dj版", "钢琴版", "男声版", "女声版", "demo", "acoustic", "原唱"]
+    var matches: [(track: MusicTrack, studio: Bool, named: Bool)] = []
+    var others = [MusicTrack]()
+    for track in tracks {
+      let title = key(track.title)
+      let artists = (track.artists?.map(\.name) ?? [track.artist]).map(key).filter { !$0.isEmpty }
+      if track.id == tracks.first?.id, artists.contains(query) { return tracks }
+      let base = key(String(track.title.prefix { !"（(【[".contains($0) }))
+      let named = artists.contains { query == $0 + base || query == base + $0 || query == $0 + title || query == title + $0 }
+      let suffix = title.hasPrefix(query) ? String(title.dropFirst(query.count)) : ""
+      guard !base.isEmpty, title == query || base == query || named || variants.contains(suffix) else {
+        others.append(track)
+        continue
+      }
+      // Inspect version labels separately so titles like “Live Forever” stay intact.
+      let labels = (track.aliases ?? []).map(key)
+      let variant = variants.contains(suffix) || labels.contains { variants.contains($0) }
+      matches.append((track, title == base && !variant, named))
+    }
+    guard !matches.isEmpty else { return tracks }
+    let references = Set(matches.compactMap { $0.track.originalSongID }.filter { $0 > 0 }.map(String.init))
+    let linkedArtists = Set(matches.filter { references.contains($0.track.id.rawID) }.map { $0.track.artist })
+    func priority(_ item: (track: MusicTrack, studio: Bool, named: Bool)) -> Int {
+      let song = item.track
+      let linked = references.contains(song.id.rawID)
+      let cover = song.originCoverType == 2 || song.originalSongID != nil
+      // An unrelated song can have the same name and its own original flag.
+      let original = song.originCoverType == 1 && (references.isEmpty || linkedArtists.contains(song.artist))
+      return (item.named ? 100 : 0) + (linked ? 40 : 0) + (item.studio ? 10 : 0)
+        + (original ? 4 : 0) - (cover && (references.isEmpty || !linkedArtists.isEmpty) ? 2 : 0)
+    }
+    return matches.sorted { priority($0) > priority($1) }.map(\.track) + others
   }
 }

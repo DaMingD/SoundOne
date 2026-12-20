@@ -10,6 +10,7 @@ struct CloudArtistView: View {
   @State private var info: ArtistInfo?
   @State private var failure: String?
   @State private var tab = Tab.hot
+  @State private var showTitle = false
   @State private var tint: Color = .pink
   @State private var attempt = 0
   @Environment(\.accessibilityReduceMotion) private var reduce
@@ -24,13 +25,17 @@ struct CloudArtistView: View {
           header(width: width)
           content.padding(.horizontal, 20).padding(.top, 16)
         }
-      }.ignoresSafeArea(edges: .top)
-        .background(
-          LinearGradient(colors: [tint.opacity(0.32), Color(uiColor: .systemBackground)], startPoint: .top, endPoint: .center)
-            .ignoresSafeArea())
+      }
+      .onScrollGeometryChange(for: Bool.self) { scroll in
+        scroll.visibleRect.minY > width * 0.92 - 120
+      } action: { _, collapsed in
+        showTitle = collapsed
+      }
+      .ignoresSafeArea(edges: .top)
+      .background(Color(uiColor: .systemBackground).ignoresSafeArea())
     }
-    .navigationTitle(info?.artist.name ?? artist.name).navigationBarTitleDisplayMode(.inline)
-    .toolbarBackground(.hidden, for: .navigationBar)
+    .navigationTitle(showTitle ? (info?.artist.name ?? artist.name) : "").navigationBarTitleDisplayMode(.inline)
+    .toolbarBackground(showTitle ? .automatic : .hidden, for: .navigationBar)
     .environment(\.queueSource, "艺人 · " + artist.name)
     .task(id: attempt) {
       failure = nil
@@ -55,12 +60,15 @@ struct CloudArtistView: View {
           tint
           if let url = info?.artist.cover ?? artist.cover { RemoteImage(url: url, size: 1000) }
         }
+        // Clip after parallax so the translated photo cannot spill into the tabs.
         .frame(width: width, height: height + stretch)
+        .offset(y: reduce ? 0 : max(0, -y * 0.45))
+        .frame(width: width, height: height + stretch, alignment: .bottom)
         .clipped()
-        .offset(y: reduce ? -stretch : (y > 0 ? -stretch : -y * 0.45))
-        LinearGradient(colors: [.clear, .clear, tint.opacity(0.6), Color(uiColor: .systemBackground)],
+        .allowsHitTesting(false)
+        LinearGradient(colors: [.clear, Color(uiColor: .systemBackground).opacity(0.75), Color(uiColor: .systemBackground)],
                        startPoint: .top, endPoint: .bottom)
-          .frame(height: height * 0.55).offset(y: y > 0 ? 0 : 0)
+          .frame(height: height * 0.52).allowsHitTesting(false)
         HStack(alignment: .bottom) {
           VStack(alignment: .leading, spacing: 4) {
             Text(info?.artist.name ?? artist.name).font(.system(size: 34, weight: .bold)).lineLimit(2)
@@ -76,7 +84,7 @@ struct CloudArtistView: View {
           Spacer()
           followButton
         }.padding(20)
-      }.frame(width: width, height: height)
+      }.frame(width: width, height: height, alignment: .bottom)
     }.frame(height: height)
   }
 

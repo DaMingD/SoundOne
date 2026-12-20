@@ -84,7 +84,8 @@ struct TransitionSettings: Equatable {
       }
     }
   }
-  var mode: Mode = .gapless
+  static let defaultMode: Mode = .autoMix
+  var mode: Mode = Self.defaultMode
   /// Crossfade length in seconds (1–12).
   var seconds: Double = 6
   var adaptive = false
@@ -263,7 +264,7 @@ struct PlaybackPreferences: View {
   @AppStorage("quality.degrade", store: .musicPreferences) private var degrade = true
   @AppStorage("preload.next", store: .musicPreferences) private var preload = true
   @AppStorage("preload.cellular", store: .musicPreferences) private var preloadCell = false
-  @AppStorage("transition.mode", store: .musicPreferences) private var mode = TransitionSettings.Mode.gapless.rawValue
+  @AppStorage("transition.mode", store: .musicPreferences) private var mode = TransitionSettings.defaultMode.rawValue
   @AppStorage("transition.seconds", store: .musicPreferences) private var seconds = 6.0
   @AppStorage("transition.adaptive", store: .musicPreferences) private var adaptive = false
   @AppStorage("transition.album", store: .musicPreferences) private var keepAlbum = true
@@ -317,7 +318,7 @@ struct PlaybackPreferences: View {
             Slider(value: $seconds, in: 1...12, step: 1).accessibilityIdentifier("fadeSeconds")
           }
         }
-        CrossfadePreview(mode: TransitionSettings.Mode(rawValue: mode) ?? .gapless, seconds: seconds)
+        CrossfadePreview(mode: TransitionSettings.Mode(rawValue: mode) ?? TransitionSettings.defaultMode, seconds: seconds)
           .frame(height: 86).listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
         Toggle("专辑顺序播放时保留原始衔接", isOn: $keepAlbum)
       } header: {

@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 import UIKit
 
@@ -365,8 +366,15 @@ extension RoundTests {
     let name = "t-\(UUID().uuidString)"
     let prefs = UserDefaults(suiteName: name)!
     defer { prefs.removePersistentDomain(forName: name) }
-    XCTAssertEqual(TransitionSettings.load(prefs).mode, .gapless)
-    prefs.set(2, forKey: "transition.mode")
+    let defaults = TransitionSettings.load(prefs)
+    XCTAssertEqual(defaults.mode, .autoMix)
+    XCTAssertEqual(defaults.fade, 6)
+    XCTAssertTrue(defaults.keepAlbumSegues)
+    for mode in TransitionSettings.Mode.allCases {
+      prefs.set(mode.rawValue, forKey: "transition.mode")
+      XCTAssertEqual(TransitionSettings.load(prefs).mode, mode)
+    }
+    prefs.set(TransitionSettings.Mode.crossfade.rawValue, forKey: "transition.mode")
     prefs.set(40.0, forKey: "transition.seconds")
     let t = TransitionSettings.load(prefs)
     XCTAssertEqual(t.fade, 12, "clamped to 12 s")
@@ -1935,5 +1943,166 @@ extension RoundTests {
     XCTAssertThrowsError(try SoundOneNews.verified(JSONSerialization.data(withJSONObject: invalid)))
     invalid.removeValue(forKey: "signature")
     XCTAssertThrowsError(try SoundOneNews.verified(JSONSerialization.data(withJSONObject: invalid)))
+  }
+}
+
+extension RoundTests {
+  func testSearchErrorsAreNotEmptyResults() async {
+    let service = CloudService()
+    let state = SearchResults()
+    for (index, json) in [
+      #"{"code":-460,"result":{"songCount":0}}"#,
+      #"{"code":301}"#,
+      #"{"code":200}"#,
+      #"{"code":200,"result":{}}"#,
+      #"{"code":200,"result":{"songCount":3,"songs":[]}}"#
+    ].enumerated() {
+      let request = SearchResults.Request(term: "枪花", category: "歌曲", owner: nil, retry: index)
+      await state.load(request) {
+        try await service.decodeSearchPage(Data(json.utf8), term: request.term, type: .songs, offset: 0) { _ in
+          XCTFail("不应加载详情")
+          return []
+        }
+      }
+      XCTAssertNil(state.page)
+      XCTAssertNotNil(state.failure)
+      XCTAssertTrue(state.needsRetry(request))
+      if index == 0 { XCTAssertTrue(state.failure?.contains("-460") == true) }
+    }
+  }
+
+  func testSearchEmptyCanResubmitAndIncompleteDetailsKeepHits() async {
+    let service = CloudService()
+    let state = SearchResults()
+    let first = SearchResults.Request(term: "涅槃", category: "综合", owner: nil, retry: 0)
+    await state.load(first) {
+      try await service.decodeSearchPage(Data(#"{"code":200,"result":{"songCount":0}}"#.utf8),
+        term: first.term, type: .songs, offset: 0) { _ in [] }
+    }
+    XCTAssertNil(state.failure)
+    XCTAssertEqual(state.page?.count, 0)
+    XCTAssertTrue(state.needsRetry(first))
+    let next = SearchResults.Request(term: first.term, category: first.category, owner: nil, retry: 1)
+    await state.load(next) {
+      let json = #"{"code":200,"result":{"songCount":2,"songs":[{"id":101,"name":"A"},{"id":102,"name":"B"}]}}"#
+      return try await service.decodeSearchPage(Data(json.utf8), term: next.term, type: .songs, offset: 0) { ids in
+        XCTAssertEqual(ids, [101, 102])
+        return [self.track("102")]
+      }
+    }
+    XCTAssertEqual(state.page?.songs.map { $0.id.rawID }, ["101", "102"])
+    XCTAssertFalse(state.needsRetry(next))
+  }
+}
+
+extension RoundTests {
+  func testOriginalRankingUsesLinkedSongAndRespectsVersionRequests() throws {
+    let data = Data("""
+    [
+      {"id":1,"name":"十年","ar":[{"name":"翻唱歌手"}],"originCoverType":2,"originSongSimpleData":{"songId":4}},
+      {"id":2,"name":"十年 (Live)","ar":[{"name":"陈奕迅"}]},
+      {"id":3,"name":"十年","ar":[{"name":"同名作品歌手"}],"originCoverType":1},
+      {"id":4,"name":"十年","ar":[{"name":"陈奕迅"}],"originCoverType":1},
+      {"id":5,"name":"十年（伴奏）","ar":[{"name":"乐队"}]},
+      {"id":6,"name":"十年人间","ar":[{"name":"十年"}],"originCoverType":1}
+    ]
+    """.utf8)
+    let songs = try JSONDecoder().decode([CloudSong].self, from: data).map(\.track)
+    func first(_ term: String) -> String? {
+      SongSearchOrder.ranked(songs, term: term).first?.id.rawID
+    }
+    XCTAssertEqual(first("十年"), "4")
+    XCTAssertEqual(first(" 陈奕迅 十年 "), "4")
+    XCTAssertEqual(first("十年 翻唱歌手"), "1")
+    XCTAssertEqual(first("十年 LIVE"), "2")
+    XCTAssertEqual(first("十年 伴奏"), "5")
+    XCTAssertEqual(first("十年人间"), "6")
+    XCTAssertEqual(SongSearchOrder.ranked(songs, term: "陈奕迅"), songs)
+    XCTAssertEqual(SongSearchOrder.ranked(songs, term: "十年").count, songs.count)
+  }
+
+  func testOriginalRankingStableWhenMetadataIsIncomplete() throws {
+    let data = Data("""
+    [
+      {"id":1,"name":"Live Forever (Live)"},
+      {"id":2,"name":"Live Forever","originCoverType":2},
+      {"id":3,"name":"Live Forever","originCoverType":1},
+      {"id":4,"name":"Live Forever","originCoverType":1}
+    ]
+    """.utf8)
+    let songs = try JSONDecoder().decode([CloudSong].self, from: data).map(\.track)
+    XCTAssertEqual(SongSearchOrder.ranked(songs, term: "live forever").map { $0.id.rawID }, ["3","4","2","1"])
+    XCTAssertEqual(SongSearchOrder.ranked(songs, term: "Oasis"), songs)
+  }
+}
+
+extension RoundTests {
+  func testCoverLightSurvivesCacheEvictionOnWake() async throws {
+    let path = "/\(UUID().uuidString).png"
+    let url = try XCTUnwrap(URL(string: "https://example.invalid" + path))
+    let key = try XCTUnwrap((path + "@600").addingPercentEncoding(withAllowedCharacters: .alphanumerics))
+    let file = OnlineCatalog.coverFolder.appendingPathComponent(key + ".img")
+    try FileManager.default.createDirectory(at: OnlineCatalog.coverFolder, withIntermediateDirectories: true)
+    let data = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64)).pngData { context in
+      UIColor.green.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+    }
+    try data.write(to: file)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let item = MusicTrack(id: track(UUID().uuidString).id, title: "Wake", artist: "Test",
+                          album: nil, artwork: url, durationMS: nil, isrc: nil)
+    let id = try XCTUnwrap(OnlineCatalog.shared.songs(for: [item]).first?.id)
+    let image = await OnlineCatalog.shared.loadImage(id)
+    XCTAssertNotNil(image)
+    try FileManager.default.removeItem(at: file)
+    func light(_ phase: ScenePhase, song: Int, playing: Bool = true) -> some View {
+      CoverLight(id: song, playing: playing).environment(\.scenePhase, phase)
+    }
+    let host = UIHostingController(rootView: light(.active, song: id))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.isHidden = false
+    defer { window.isHidden = true }
+    func checkColor(green: Bool) async throws {
+      try await Task.sleep(for: .milliseconds(350))
+      let view = try XCTUnwrap(host.view)
+      let preview = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 40)).image { _ in
+        view.drawHierarchy(in: CGRect(x: 0, y: 0, width: 40, height: 40), afterScreenUpdates: true)
+      }
+      let context = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+        bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+      context.draw(try XCTUnwrap(preview.cgImage), in: CGRect(x: 0, y: 0, width: 1, height: 1))
+      let rgba = Array(UnsafeBufferPointer(start: try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self), count: 4))
+      let difference = Int(rgba[1]) - Int(rgba[0])
+      XCTAssertGreaterThan(green ? difference : -difference, 60, "background pixel: \(rgba)")
+    }
+    try await checkColor(green: true)
+    host.rootView = light(.background, song: id)
+    try await Task.sleep(for: .milliseconds(100))
+    OnlineCatalog.releaseCoverMemory()
+    XCTAssertNil(OnlineCatalog.cachedImage(id))
+    host.rootView = light(.active, song: id)
+    try await checkColor(green: true)
+
+    // Switch songs in the background. Even paused, the next foreground
+    // frame should use the new artwork from disk, not the previous song.
+    let nextURL = try XCTUnwrap(URL(string: "https://example.invalid/\(UUID().uuidString).png"))
+    let nextKey = try XCTUnwrap((nextURL.path + "@600").addingPercentEncoding(withAllowedCharacters: .alphanumerics))
+    let nextFile = OnlineCatalog.coverFolder.appendingPathComponent(nextKey + ".img")
+    let next = MusicTrack(id: track(UUID().uuidString).id, title: "Next", artist: "Test",
+                          album: nil, artwork: nextURL, durationMS: nil, isrc: nil)
+    let nextID = try XCTUnwrap(OnlineCatalog.shared.songs(for: [next]).first?.id)
+    let red = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64)).pngData { context in
+      UIColor.red.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+    }
+    try red.write(to: nextFile)
+    defer { try? FileManager.default.removeItem(at: nextFile) }
+    host.rootView = light(.background, song: nextID, playing: false)
+    try await Task.sleep(for: .milliseconds(150))
+    XCTAssertNil(OnlineCatalog.cachedImage(nextID))
+    host.rootView = light(.active, song: nextID, playing: false)
+    try await checkColor(green: false)
   }
 }

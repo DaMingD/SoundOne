@@ -1599,7 +1599,8 @@ extension PlaybackResolverTests {
       let prefs = UserDefaults.musicPreferences
       let seconds = prefs.object(forKey: "transition.seconds")
       defer { prefs.set(seconds, forKey: "transition.seconds") }
-      prefs.set(TransitionSettings.Mode.autoMix.rawValue, forKey: "transition.mode")
+      prefs.removeObject(forKey: "transition.mode")
+      XCTAssertEqual(TransitionSettings.current.mode, .autoMix)
       prefs.set(3.0, forKey: "transition.seconds")
       prefs.set(true, forKey: "preload.next")
       let songs = OnlineCatalog.shared.songs(for: [track("auto-a"), track("auto-b")])
