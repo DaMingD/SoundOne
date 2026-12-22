@@ -1,41 +1,50 @@
 import SwiftUI
 
-/// Songs liked on the NetEase account (or on this device before signing in).
 struct LikedSongsView: View {
   @Environment(Player.self) private var player
   @Environment(CloudConnection.self) private var cloud
+  @Environment(MusicAccounts.self) private var accounts
+  @State private var source: MusicPlatform?
+  @State private var query = ""
+
   var body: some View {
-    let songs = player.likedSongs
-    ScrollView { SongList(songs: songs).padding(.horizontal, 20) }
-      .environment(\.queueSource, "我喜欢的音乐")
-      .navigationTitle("我喜欢的音乐")
-      .overlay {
+    let qq = player.qqLibrary
+    let net = player.cloudLikedSongs
+    let both = accounts.verified[.qq] != nil && (cloud.account != nil || !net.isEmpty)
+    let selected = both ? source : nil
+    let songs = LibrarySongs.favorites(net,qq.favorites,source:selected,query:query)
+    ScrollView {
+      VStack(alignment:.leading,spacing:14) {
+        if selected != .cloud && qq.errors.contains(.liked) {
+          Button("QQ 音乐收藏同步失败，轻点重试") { Task { await qq.sync(.liked,catalog:player.qqCatalog,force:true) } }
+        }
+        if selected != .qq && cloud.failures.contains(.likes) {
+          Button("网易云收藏同步失败，轻点重试") { Task { await cloud.refresh() } }
+        }
         if songs.isEmpty {
-          if cloud.account != nil && !cloud.likedLoaded {
-            if !cloud.pending.contains(.likes), let problem = cloud.problem {
-              VStack(spacing: 12) {
-                Text(problem).multilineTextAlignment(.center).foregroundStyle(.secondary)
-                Button("重新加载") { Task { await cloud.refresh() } }.buttonStyle(.bordered)
-              }.padding()
-            } else {
-              ProgressView("正在同步网易云「我喜欢」")
-            }
-          } else {
-            ContentUnavailableView(
-              "还没有喜欢的歌曲", systemImage: "heart",
-              description: Text(
-                cloud.account == nil ? "登录网易云音乐后，这里会显示你喜欢的歌曲。" : "在播放页轻点爱心，即可同步到网易云「我喜欢」。"))
+          if (selected != .cloud && qq.loading.contains(.liked)) || (selected != .qq && cloud.pending.contains(.likes)) {
+            ProgressView("正在同步收藏").frame(maxWidth:.infinity)
+          } else if !query.isEmpty {
+            ContentUnavailableView.search(text:query)
+          } else if !(selected != .cloud && qq.errors.contains(.liked)) && !(selected != .qq && cloud.failures.contains(.likes)) {
+            ContentUnavailableView("还没有喜欢的歌曲",systemImage:"heart",description:Text("在播放页轻点爱心，收藏到歌曲所属平台。"))
           }
+        } else {
+          PlayAllBar(songs:songs,playTitle:"播放全部")
+          SongList(songs:songs)
         }
-      }
-      .refreshable { await cloud.refresh() }
-      .toolbar {
-        if let first = songs.first {
-          Button("随机播放", systemImage: "shuffle") {
-            _ = first
-            player.shuffle(songs, from: "我喜欢的音乐")
-          }
-        }
+      }.padding(.horizontal,20)
+    }.navigationTitle("我喜欢的音乐")
+      .toolbar { if both { SourceMenu(source:$source).accessibilityIdentifier("likedSource") } }
+      .environment(\.queueSource,"我喜欢的音乐")
+      .searchable(text:$query,prompt:"搜索歌曲、艺人或专辑")
+      .task(id:ObjectIdentifier(qq)) { await qq.sync(.liked,catalog:player.qqCatalog) }
+      .onChange(of:ObjectIdentifier(qq)) { query = ""; source = nil }
+      .onChange(of:cloud.account?.userID) { query = ""; source = nil }
+      .refreshable {
+        async let refresh: Void = qq.sync(.liked,catalog:player.qqCatalog,force:true)
+        await cloud.refresh()
+        await refresh
       }
   }
 }
@@ -111,6 +120,19 @@ struct CloudListShelf: View {
   var personal = false
   /// How many lists the shelf shows; "查看全部" always shows every list.
   var shelfLimit = Int.max
+  var qqLists: [QQPage.Item] = []
+
+  @ViewBuilder private func tiles(width:CGFloat, limit:Int) -> some View {
+    if qqLists.isEmpty {
+      ForEach(lists.prefix(limit)) { CloudListTile(list:$0,width:width,personal:personal) }
+    } else {
+      ForEach(0..<min(limit,max(lists.count,qqLists.count)),id:\.self) { index in
+        if index < lists.count { CloudListTile(list:lists[index],width:width,personal:personal).id(lists[index].id) }
+        if index < qqLists.count { QQItemLink(item:qqLists[index],width:width).id(qqLists[index].id) }
+      }
+    }
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack {
@@ -119,14 +141,14 @@ struct CloudListShelf: View {
         NavigationLink("查看全部") {
           ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), alignment: .top)], spacing: 20) {
-              ForEach(lists) { CloudListTile(list: $0, width: 150, personal: personal) }
+              tiles(width:150,limit:Int.max)
             }.padding()
           }.navigationTitle(title)
         }.font(.subheadline).foregroundStyle(.secondary)
       }.padding(.horizontal, 20)
       ScrollView(.horizontal) {
         LazyHStack(alignment: .top, spacing: Layout.gap) {
-          ForEach(lists.prefix(shelfLimit)) { CloudListTile(list: $0, width: width, personal: personal) }
+          tiles(width:width,limit:shelfLimit)
         }.padding(.horizontal, Layout.margin)
       }.scrollIndicators(.hidden)
     }
@@ -145,5 +167,45 @@ struct CloudSignInPrompt: View {
       CloudEntry().padding(14).background(
         Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
     }.padding(.horizontal, 24).padding(.vertical, 20)
+  }
+}
+
+struct MusicSignInPrompt: View {
+  let message: String
+  @State private var showAccounts = false
+
+  var body: some View {
+    VStack(spacing: 14) {
+      Text(message).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+      Button("连接音乐账号") { showAccounts = true }
+        .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+        .accessibilityIdentifier("connectMusic")
+    }.frame(maxWidth: .infinity).padding(24)
+      .sheet(isPresented: $showAccounts) {
+        NavigationStack {
+          List {
+            CloudEntry()
+            QQAccountEntry()
+          }.navigationTitle("音乐账号").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { showAccounts = false } } }
+        }.presentationDetents([.medium, .large])
+      }
+  }
+}
+
+struct SourceMenu: View {
+  @Binding var source: MusicPlatform?
+
+  var body: some View {
+    Menu {
+      Picker("音源", selection: $source) {
+        Text("全部音源").tag(MusicPlatform?.none)
+        Text("网易云").tag(Optional(MusicPlatform.cloud))
+        Text("QQ 音乐").tag(Optional(MusicPlatform.qq))
+      }
+    } label: {
+      Label(source?.displayName ?? "筛选音源", systemImage: source == nil ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+        .labelStyle(.iconOnly).frame(minWidth: 40, minHeight: 44)
+    }.accessibilityValue(source?.displayName ?? "全部音源")
   }
 }

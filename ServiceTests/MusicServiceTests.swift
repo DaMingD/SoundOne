@@ -1,3 +1,4 @@
+import SwiftUI
 import WebKit
 import XCTest
 
@@ -457,8 +458,20 @@ private final class QQLoginStub: URLProtocol {
       body = #"{"code":0,"data":{"creator":{"nick":"测试账号"}}}"#
     case "u.y.qq.com":
       guard let json = try? JSONSerialization.jsonObject(with: readBody()) as? [String:Any],
-            let comm = json["comm"] as? [String:String],
             let rpc = json["req_0"] as? [String:Any] else { return fail() }
+      if let comm = json["comm"] as? [String:Any], comm["tmeLoginMethod"] as? Int == 3 {
+        guard url.query == nil, cookie.isEmpty, request.httpMethod == "POST",
+              rpc["module"] as? String == "music.login.LoginServer",
+              let params = rpc["param"] as? [String:Any], params["phoneNo"] as? String == "10000000000" else { return fail() }
+        if rpc["method"] as? String == "SendPhoneAuthCode", params["areaCode"] as? String == "86" {
+          body = #"{"code":0,"req_0":{"code":0,"data":{}}}"#
+        } else if rpc["method"] as? String == "Login", comm["tmeLoginType"] as? Int == 0,
+                  params["code"] as? String == "001234", params["loginMode"] as? Int == 1 {
+          body = #"{"code":0,"req_0":{"code":0,"data":{"musicid":123,"musickey":"sample","encryptUin":"enc","loginType":1}}}"#
+        } else { return fail() }
+        break
+      }
+      guard let comm = json["comm"] as? [String:String] else { return fail() }
       let method = rpc["method"] as? String
       if method == "GetSession" {
         guard comm["sid"] == nil else { return fail() }
@@ -789,5 +802,447 @@ extension MusicServiceTests {
     XCTAssertNil(accounts.verified[.qq])
     try accounts.disconnect(.qq)
     XCTAssertNil(accounts.savedQQOwner())
+  }
+}
+
+extension MusicServiceTests {
+  func testQQPhoneLoginWithStub() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [QQLoginStub.self]
+    let service = QQAccountService(configuration:config)
+    let sent = try await service.phone("10000000000",code:nil)
+    XCTAssertNil(sent)
+    let result = try await service.phone("10000000000",code:"001234")
+    let bytes = try XCTUnwrap(result)
+    let session = try JSONDecoder().decode(QQSession.self,from:bytes)
+    XCTAssertEqual(session.phoneLoginType,1)
+    XCTAssertEqual(session.encryptedUser,"enc")
+    XCTAssertFalse(String(decoding:bytes,as:UTF8.self).contains("001234"))
+    let store = SessionStore(service:UUID().uuidString)
+    defer { try? store.remove(.qq) }
+    let accounts = MusicAccounts(store:store)
+    try await accounts.connect(bytes,using:service)
+    XCTAssertEqual(accounts.verified[.qq]?.nickname,"测试账号")
+    XCTAssertEqual(accounts.verified[.qq]?.membership,"超级会员")
+  }
+
+  func testQQSMSFailures() {
+    XCTAssertFalse(QQAccountService.validPhone("1234"))
+    XCTAssertThrowsError(try QQAccountService.phoneReply(Data(#"{"code":0,"req_0":{"code":100001}}"#.utf8))) {
+      guard case QQAccountService.SMSFailure.limited = $0 else { return XCTFail() }
+    }
+    for host in ["captcha.qq.com","captcha.qq.com.example.org"] {
+      let data = Data("{\"code\":0,\"req_0\":{\"code\":20276,\"data\":{\"securityURL\":\"https://\(host)/\"}}}".utf8)
+      XCTAssertThrowsError(try QQAccountService.phoneReply(data)) {
+        if case QQAccountService.SMSFailure.challenge = $0 { XCTAssertEqual(host,"captcha.qq.com") }
+        else { XCTAssertNotEqual(host,"captcha.qq.com") }
+      }
+    }
+  }
+
+  func testQQCollectionPagingAndComments() throws {
+    let row = ["singerMid":"Test","singerName":"歌手"]
+    var page = try QQCatalog.collectionResults(["body":["singer":[row,row]],"meta":["sum":22]],kind:1,offset:0)
+    XCTAssertEqual(page.qqItems.count,1)
+    XCTAssertEqual(page.qqItems.first?.id,.singer("Test"))
+    XCTAssertTrue(page.more)
+    let more = try QQCatalog.collectionResults(["body":["singer":[row,["mid":"T2","name":"乙"]]]],kind:1,offset:20)
+    CloudService.merge(&page,more)
+    XCTAssertEqual(page.count,2)
+    XCTAssertFalse(page.more)
+    let comment = ["CmId":"1","Nick":"甲","Content":"测试","SeqNo":"abc"]
+    let list = try QQCommentPage(["CommentList":["Comments":[comment,comment],"HasMore":1,"Total":5]])
+    XCTAssertEqual(list.items.count,1)
+    XCTAssertEqual(list.next,"abc")
+    XCTAssertThrowsError(try QQCommentPage([:]))
+  }
+}
+
+extension MusicServiceTests {
+  func testQQUnifiedFavoritesAndStalePages() async {
+    let state = QQLibraryState()
+    let cloud = recording(.cloud)
+    let qq = recording(.qq)
+    let second = MusicStudio.MusicTrack(id:.init(platform:.qq,origin:.online,rawID:"otherQQ"),
+      title:"乙",artist:"乙",album:nil,artwork:nil,durationMS:nil,isrc:nil)
+    await state.sync(.liked,force:true) { offset in
+      offset == 0 ? QQPage(tracks:[qq],next:1) : QQPage(tracks:[qq,second])
+    }
+    XCTAssertEqual(state.favorites.count,2)
+    let mixed = Player.interleave(OnlineCatalog.shared.songs(for:[cloud]),state.favorites)
+    XCTAssertEqual(mixed.map(\.platform),[.cloud,.qq,.qq])
+    await state.sync(.liked,force:true) { _ in
+      state.revision += 1
+      return QQPage()
+    }
+    XCTAssertEqual(state.favorites.count,2)
+    await state.sync(.liked,force:true) { _ in throw URLError(.timedOut) }
+    XCTAssertTrue(state.errors.contains(.liked))
+    XCTAssertEqual(state.favorites.count,2)
+    await state.sync(.liked,force:false) { _ in QQPage() }
+    XCTAssertTrue(state.favorites.isEmpty)
+    XCTAssertTrue(state.errors.isEmpty)
+  }
+
+  func testQQCollectionIndexDropsRemovedPlaylist() async {
+    let state = QQLibraryState()
+    let item = QQPage.Item(id:.playlist(20), name:"测试")
+    await state.sync(.saved,force:true) { _ in QQPage(items:[item]) }
+    await state.sync(item.id,force:true) { _ in QQPage(tracks:[self.recording(.qq)]) }
+    XCTAssertEqual(state.indexSongs.count,1)
+    await state.sync(.saved,force:true) { _ in QQPage() }
+    XCTAssertTrue(state.indexed.isEmpty)
+    XCTAssertTrue(state.indexSongs.isEmpty)
+  }
+}
+
+extension MusicServiceTests {
+  func testQQProfileWithVerifiedFixture() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [QQLoginStub.self]
+    let service = QQAccountService(configuration:config)
+    let store = SessionStore(service:UUID().uuidString)
+    defer { try? store.remove(.qq) }
+    let accounts = MusicAccounts(store:store)
+    let session = QQSession(method:.qq,user:"123",key:"sample")
+    try await accounts.connect(JSONEncoder().encode(session),using:service)
+    let player = Player()
+    let state = player.qqLibrary
+    for section in [QQSection.created,.saved,.singers,.albums,.liked] { state.collections[section] = [] }
+    state.favorites = OnlineCatalog.shared.songs(for:[recording(.qq)])
+    let host = UIHostingController(rootView: QQAccountSheet().environment(accounts).environment(player))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene:scene)
+    window.rootViewController = host
+    window.isHidden = false
+    defer { window.isHidden = true }
+    try await Task.sleep(for:.milliseconds(500))
+    let view = try XCTUnwrap(host.view)
+    let image = UIGraphicsImageRenderer(bounds:view.bounds).image { _ in
+      view.drawHierarchy(in:view.bounds,afterScreenUpdates:true)
+    }
+    let screenshot = XCTAttachment(image:image)
+    screenshot.name = "QQProfile"
+    screenshot.lifetime = .keepAlways
+    add(screenshot)
+    XCTAssertEqual(player.likedSongs.filter { $0.platform == .qq }.count,1)
+    player.sessionChanged(for:.qq)
+    XCTAssertTrue(player.qqLibrary.favorites.isEmpty)
+    XCTAssertTrue(player.qqLibrary.collections.isEmpty)
+  }
+}
+
+extension MusicServiceTests {
+  func testQQDetailIdentifiersAndAlbumOrder() throws {
+    let row: [String:Any] = ["mid":"001A","title":"测试","album":["mid":"0123","name":"专辑"],
+      "singer":[["mid":"00A","name":"甲"],["mid":"00B","name":"乙"]],"index_cd":0,"index_album":1]
+    let song = try XCTUnwrap(QQCatalog.track(row))
+    XCTAssertNil(song.albumID)
+    XCTAssertEqual(song.artists?.compactMap(\.qqMID),["00A","00B"])
+    let copy = try JSONDecoder().decode(MusicStudio.MusicTrack.self,from:JSONEncoder().encode(song))
+    XCTAssertEqual(copy.qqAlbumMID,"0123")
+    var second = copy
+    second.trackNumber = 2
+    XCTAssertTrue(TransitionSettings.continuesAlbum(song,second))
+    second.qqAlbumMID = "123"
+    XCTAssertFalse(TransitionSettings.continuesAlbum(song,second))
+    XCTAssertThrowsError(try QQProfileInfo.parse(.album("0123"),["basicInfo":["albumMid":"123"]]))
+    XCTAssertThrowsError(try QQProfileInfo.parse(.singer("00A"),["singer_list":[["basic_info":["singer_mid":"00B"]]]]))
+  }
+}
+
+extension MusicServiceTests {
+  func testQQAlbumSortsAcrossPagesAndDiscs() async throws {
+    func track(_ mid:String,_ disc:Int,_ number:Int) -> MusicStudio.MusicTrack {
+      .init(id:.init(platform:.qq,origin:.online,rawID:mid),title:mid,artist:"甲",album:"测试",artwork:nil,
+            durationMS:nil,isrc:nil,trackNumber:number,disc:String(disc),qqAlbumMID:"Album")
+    }
+    let result = try await QQCatalog.completeAlbum { offset in
+      if offset == 0 { return QQPage(tracks:[track("c",2,1),track("b",1,2)],next:2) }
+      XCTAssertEqual(offset,2)
+      return QQPage(tracks:[track("a",1,1),track("b",1,2)])
+    }
+    XCTAssertEqual(result.tracks.map(\.title),["a","b","c"])
+    XCTAssertNil(result.next)
+  }
+}
+
+extension MusicServiceTests {
+  func testQQDiscussionWritesAndPreviews() throws {
+    let target = QQDiscussion.playlist(9584942144)
+    let fields = try target.payload(text:"  你好\n",reply:"parent")
+    XCTAssertEqual(fields["BizType"] as? Int,3)
+    XCTAssertEqual(fields["BizId"] as? String,"9584942144")
+    XCTAssertEqual(fields["Content"] as? String,"你好")
+    XCTAssertEqual(fields["RepliedCmId"] as? String,"parent")
+    XCTAssertNil(try QQDiscussion.song(1).payload(text:"好",reply:nil)["RepliedCmId"])
+    XCTAssertThrowsError(try target.payload(text:"  ",reply:nil))
+    XCTAssertFalse(QQDiscussion.accepted(["SubCode":0]))
+    XCTAssertFalse(QQDiscussion.accepted(["SubCode":1,"AddedCmId":"42"]))
+    XCTAssertTrue(QQDiscussion.accepted(["SubCode":0,"AddedCmId":"42"]))
+    let child = ["CmId":"kid","Content":"回复"]
+    let row:[String:Any] = ["CmId":"parent","Content":"评论","SubComments":[child,child]]
+    let list = try QQCommentPage(["CommentList":["Comments":[row]]])
+    XCTAssertEqual(list.items.first?.preview.map(\.id),["kid"])
+  }
+
+  @MainActor func testQQPlaylistFavoriteAndDelayedSync() async throws {
+    let body:[String:Any] = ["dirinfo":["id":"42","title":"测试","creator":["nick":"作者"],"songnum":3]]
+    let info = try QQPlaylistInfo(tid:42,body:body)
+    XCTAssertEqual(info.author,"作者")
+    XCTAssertEqual(info.total,3)
+    XCTAssertThrowsError(try QQPlaylistInfo(tid:43,body:body))
+    XCTAssertTrue(QQPlaylistInfo.confirmed(["result":0],tid:42))
+    XCTAssertFalse(QQPlaylistInfo.confirmed(["result":0,"v_failedPlaylistId":["42"]],tid:42))
+    XCTAssertFalse(QQPlaylistInfo.confirmed(["result":0,"v_failedPlaylistId":[42]],tid:42))
+    let state = QQLibraryState()
+    let item = QQPage.Item(id:.playlist(42),name:info.title)
+    await state.sync(.saved,force:true) { _ in
+      state.applyPlaylist(item,saved:true)
+      return QQPage()
+    }
+    XCTAssertEqual(state.indexSources.map(\.id),[item.id])
+    state.indexed[item.id] = []
+    state.applyPlaylist(item,saved:false)
+    XCTAssertNil(state.indexed[item.id])
+    XCTAssertTrue(state.indexSources.isEmpty)
+  }
+
+  @MainActor func testQQRoamingSourceAndOrder() {
+    let qq = RadioSelection.qq, mixed = RadioSelection.mixed
+    XCTAssertEqual(RadioSelection.resolve(RadioSelection.automatic,cloud:true,qq:true),mixed)
+    XCTAssertEqual(RadioSelection.resolve(RadioSelection.automatic,cloud:false,qq:true),qq)
+    XCTAssertEqual(RadioSelection.resolve(RadioSelection.automatic,cloud:true,qq:false),0)
+    XCTAssertEqual(RadioSelection.resolve(RadioSelection.automatic,cloud:false,qq:false),0)
+    XCTAssertEqual(RadioSelection.resolve(0,cloud:true,qq:true),0)
+    XCTAssertEqual(RadioSelection.resolve(0,cloud:false,qq:true),qq)
+    XCTAssertEqual(RadioSelection.resolve(mixed,cloud:true,qq:false),0)
+    XCTAssertEqual(RadioSelection.resolve(mixed,cloud:true,qq:true),mixed)
+    let songs = (1...4).map { Song(id: -$0,title:"歌",artist:"艺人",platform:.qq) }
+    let batch = RadioSelection.fresh(songs + songs,excluding:[-3],recent:[-1])
+    XCTAssertEqual(batch.map(\.id),[-2,-4,-1])
+    XCTAssertEqual(Player.interleave([songs[2]],batch).map(\.id),[-3,-2,-4,-1])
+  }
+}
+
+extension MusicServiceTests {
+  func testDailyGroupingKeepsRankingAndVersions() {
+    let net = recording(.cloud)
+    var qq = recording(.qq)
+    qq.artists = [.init(id:nil,name:"陈奕迅",qqMID:"abc")]
+    qq.qqAlbumMID = "xyz"
+    let groups = UnifiedSearch.grouped([net,qq,net])
+    XCTAssertEqual(groups.count,1)
+    XCTAssertEqual(groups.first?.primary.id,net.id)
+    XCTAssertEqual(groups.first?.alternate?.id,qq.id)
+    qq.aliases = ["现场"]
+    XCTAssertEqual(UnifiedSearch.grouped([net,qq]).count,2)
+    let related = UnifiedSearch.related([qq,net,qq],term:"陈奕迅")
+    XCTAssertEqual(related.artists.map(\.id),[.singer("abc")])
+    XCTAssertEqual(related.albums.map(\.id),[.album("xyz")])
+  }
+
+  func testDailyRefreshRetainsGoodPageOnFailure() async {
+    let state = QQLibraryState()
+    let song = recording(.qq)
+    await state.refreshDaily(force:false) { QQPage(tracks:[song]) }
+    XCTAssertEqual(state.dailySongs.first?.remote?.id,song.id)
+    await state.refreshDaily(force:false) { XCTFail("重复加载"); return QQPage() }
+    await state.refreshDaily(force:true) { throw QQCatalog.Failure.http(503) }
+    XCTAssertTrue(state.dailyFailed)
+    XCTAssertEqual(state.dailySongs.count,1)
+    await state.refreshDaily(force:false) { QQPage(tracks:[song]) }
+    XCTAssertFalse(state.dailyFailed)
+    XCTAssertFalse(state.refreshingDaily)
+  }
+
+  func testQQSearchCacheSeparatesAccountsAndCategories() async {
+    let results = SearchResults()
+    var calls = 0
+    func load(_ category:String, _ owner:String, _ retry:Int = 0) async {
+      await results.load(.init(term:"十年",category:category,owner:owner,retry:retry)) {
+        calls += 1
+        return .init(songs:[self.recording(category == "综合" ? .cloud : .qq)],more:false)
+      }
+    }
+    await load("QQ 音乐","a")
+    await load("综合","a")
+    await load("QQ 音乐","a")
+    XCTAssertEqual(calls,2)
+    XCTAssertEqual(results.songs.first?.platform,.qq)
+    await load("QQ 音乐","b")
+    await load("QQ 音乐","b",1)
+    XCTAssertEqual(calls,4)
+  }
+
+  func testQQCoverSizing() throws {
+    let url = try XCTUnwrap(URL(string:"https://y.gtimg.cn/music/photo_new/T002R500x500M000abc.jpg"))
+    XCTAssertEqual(OnlineCatalog.qqThumbnail(url,size:160)?.lastPathComponent,"T002R150x150M000abc.jpg")
+    XCTAssertNil(OnlineCatalog.qqThumbnail(url,size:600))
+    XCTAssertNil(OnlineCatalog.qqThumbnail(URL(string:"https://p1.music.126.net/music/photo_new/T002R500x500M000abc.jpg")!,size:160))
+  }
+
+  func testQQConcurrentPlaybackAndCoverDetails() async throws {
+    actor Calls {
+      var count = 0
+      func add() { count += 1 }
+    }
+    let calls = Calls()
+    let cache = QQTrackDetails()
+    let track = recording(.qq)
+    let fetch: @Sendable () async throws -> MusicStudio.MusicTrack = {
+      await calls.add()
+      try await Task.sleep(for:.milliseconds(40))
+      return track
+    }
+    async let audio = cache.value(track.id,fetch:fetch)
+    async let image = cache.value(track.id,fetch:fetch)
+    let (a,b) = try await (audio,image)
+    XCTAssertEqual(a,b)
+    _ = try await cache.value(track.id,fetch:fetch)
+    let count = await calls.count
+    XCTAssertEqual(count,1)
+  }
+}
+
+extension MusicServiceTests {
+  func testMixedFavoritesKeepSourceAndFilter() {
+    let net = Song(id:-71,title:"十年",artist:"陈奕迅",platform:.cloud)
+    let qq = Song(id:-72,title:"十年",artist:"陈奕迅",platform:.qq)
+    let other = Song(id:-73,title:"海阔天空",artist:"Beyond",platform:.cloud)
+    XCTAssertEqual(LibrarySongs.favorites([net,other],[qq],source:nil,query:"").map(\.id),[-71,-72,-73])
+    XCTAssertEqual(LibrarySongs.favorites([net,other],[qq],source:.qq,query:"陈奕迅").map(\.id),[-72])
+    XCTAssertEqual(LibrarySongs.favorites([net,other],[qq],source:.cloud,query:" beyond ").map(\.id),[-73])
+  }
+
+  func testQQPlaylistOwnershipAndValidation() throws {
+    let rows = [["tid":"5","dirId":"201","dirName":"心形"],["tid":"6","dirId":"9","dirName":"自建"]]
+    let own = try QQCatalog.libraryPage(.created,["v_playlist":rows],offset:0,size:30)
+    XCTAssertEqual(own.items.map(\.directory),[9])
+    let saved = try QQCatalog.libraryPage(.saved,["v_list":rows],offset:0,size:30)
+    XCTAssertNil(saved.items.last?.directory)
+    var track = recording(.qq)
+    track.qqType = 1
+    track.qqSongID = 45
+    XCTAssertThrowsError(try QQCatalog.playlistParams([track],item:saved.items[1]))
+    XCTAssertThrowsError(try QQCatalog.playlistParams([track,recording(.cloud)],item:own.items[0]))
+    XCTAssertThrowsError(try QQCatalog.createdPlaylist(["retCode":0,"result":rows[0]]))
+    XCTAssertThrowsError(try QQCatalog.createdPlaylist(["retCode":1,"result":rows[1]]))
+  }
+
+  func testQQPlaylistStaleRefreshDoesNotUndoEdit() async {
+    let state = QQLibraryState()
+    let old = QQPage.Item(id:.playlist(1),name:"旧",directory:3)
+    let new = QQPage.Item(id:.playlist(2),name:"新",directory:4)
+    await state.sync(.created,force:true) { _ in
+      state.didCreate(new)
+      return QQPage(items:[old])
+    }
+    XCTAssertEqual(state.indexSources.map(\.name),["新","旧"])
+    await state.sync(old.id,force:true) { _ in
+      state.invalidatePlaylist(old.id)
+      return QQPage(tracks:[self.recording(.qq)])
+    }
+    XCTAssertNil(state.indexed[old.id])
+  }
+
+  #if DEBUG
+  func testQQPlaylistWriteTransportAndSwitch() async throws {
+    var account = QQSession(method:.wechat,user:"51",key:"fixture")
+    var catalog = QQCatalog(login:{ account })
+    var methods = [String]()
+    var change = false
+    catalog.testTransport = { request in
+      let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String:Any])
+      let req = try XCTUnwrap(json["req"] as? [String:Any])
+      let name = try XCTUnwrap(req["method"] as? String)
+      methods.append(name)
+      let params = try XCTUnwrap(req["param"] as? [String:Any])
+      var body: [String:Any] = ["retCode":0]
+      if name == "AddPlaylist" {
+        XCTAssertEqual(params["dirName"] as? String,"旅途")
+        body["result"] = ["tid":9876543210,"dirId":8,"dirName":"旅途"]
+      } else {
+        XCTAssertEqual(params["tid"] as? Int,9876543210)
+        XCTAssertEqual(params["dirId"] as? Int,8)
+        XCTAssertEqual(params["v_songInfo"] as? [[String:Int]],[["songId":56,"songType":0]])
+      }
+      if change { account = QQSession(method:.qq,user:"52",key:"other") }
+      return (try JSONSerialization.data(withJSONObject:["code":0,"req":["code":0,"data":body]]),
+              HTTPURLResponse(url:request.url!,statusCode:200,httpVersion:nil,headerFields:nil)!)
+    }
+    let list = try await catalog.createList(" 旅途 ")
+    let track = try XCTUnwrap(QQCatalog.track(["mid":"testEdit56","id":56,"type":1,"title":"测试","singer":[["name":"歌手"]]]))
+    let song = try XCTUnwrap(OnlineCatalog.shared.song(for:track))
+    try await catalog.editList(list,songs:[song,song],adding:true)
+    try await catalog.editList(list,songs:[song],adding:false)
+    XCTAssertEqual(methods,["AddPlaylist","AddSonglist","DelSonglist"])
+    change = true
+    do {
+      _ = try await catalog.createList("旅途")
+      XCTFail("账号已切换")
+    } catch is CancellationError {}
+  }
+  #endif
+}
+
+extension MusicServiceTests {
+  func testQueueSaveUsesOnlyConnectedPlatforms() {
+    let net = Song(id:-1,title:"A",artist:"A",platform:.cloud)
+    let qq = Song(id:-2,title:"B",artist:"B",platform:.qq)
+    XCTAssertEqual(PlaylistTargets.available([qq],cloud:false,qq:true),[.qq])
+    XCTAssertTrue(PlaylistTargets.available([qq],cloud:true,qq:false).isEmpty)
+    XCTAssertEqual(PlaylistTargets.available([net,qq],cloud:true,qq:true),[.cloud,.qq])
+    XCTAssertEqual(PlaylistTargets.available([net,qq],cloud:true,qq:false),[.cloud])
+    XCTAssertTrue(PlaylistTargets.available([],cloud:true,qq:true).isEmpty)
+  }
+
+  func testPlaylistRollbackRetainsConcurrentSave() async {
+    let connection = CloudConnection()
+    let a = CloudList(id:1,name:"A")
+    let b = CloudList(id:2,name:"B")
+    let ok = await connection.updateSaved(a,true) {
+      let saved = await connection.updateSaved(b,true) {}
+      XCTAssertTrue(saved)
+      throw URLError(.notConnectedToInternet)
+    }
+    XCTAssertFalse(ok)
+    XCTAssertEqual(connection.lists.map(\.id),[2])
+    let removed = await connection.updateSaved(b,false) {
+      _ = await connection.updateSaved(a,true) {}
+      throw URLError(.timedOut)
+    }
+    XCTAssertFalse(removed)
+    XCTAssertEqual(connection.lists.map(\.id),[2,1])
+  }
+
+  func testPlaylistResponseAfterSignOutIsDiscarded() async {
+    let connection = CloudConnection()
+    let list = CloudList(id:11,name:"原账号")
+    _ = await connection.updateSaved(list,true) {}
+    let ok = await connection.updateSaved(list,false) {
+      connection.signedOut()
+      throw URLError(.cancelled)
+    }
+    XCTAssertFalse(ok)
+    XCTAssertTrue(connection.lists.isEmpty)
+    XCTAssertNil(connection.collections.problem)
+  }
+
+  func testDailyMixAndFavoritesAfterQQAccountChange() async throws {
+    let prefs = try XCTUnwrap(UserDefaults(suiteName:"DualAcceptance." + UUID().uuidString))
+    let player = Player(prefs:prefs)
+    let owner = MusicAccount(platform:.cloud,userID:"1",nickname:"测试",membership:nil)
+    await player.cloud.loadSections(for:owner,from:TestFeeds())
+    let state = player.qqLibrary
+    await state.refreshDaily(force:false) { QQPage(tracks:[self.recording(.qq)]) }
+    state.favorites = state.dailySongs
+    state.didCreate(.init(id:.playlist(55),name:"原账号歌单",directory:5))
+    XCTAssertEqual(player.dailyMix.map(\.platform),[.cloud,.qq])
+    player.sessionChanged(for:.qq)
+    XCTAssertEqual(player.dailyMix.map(\.platform),[.cloud])
+    XCTAssertTrue(player.qqLibrary.indexSources.isEmpty)
+    XCTAssertTrue(player.qqLibrary.favorites.isEmpty)
+    XCTAssertEqual(player.cloud.lists.first?.id,12)
   }
 }

@@ -8,9 +8,11 @@ struct SongContext: Equatable {
 
 /// Everything a song offers on long press, shared by every song list in the app.
 private enum SongSheet: Identifiable {
+  case qq(QQPage.Item)
   case addToList, info, comments, quality, artist(CloudArtist), album(CloudAlbum)
   var id: String {
     switch self {
+    case .qq(let item): "qq-\(item.id)"
     case .addToList: "add"
     case .info: "info"
     case .comments: "comments"
@@ -39,6 +41,7 @@ private struct SongActions: ViewModifier {
       .sheet(item: $sheet) { sheet in
         NavigationStack {
           switch sheet {
+          case .qq(let item): QQDestination(item:item)
           case .addToList: AddToPlaylist(songs: [song])
           case .info: SongInfo(song: song)
           case .comments:
@@ -57,7 +60,7 @@ private struct SongActions: ViewModifier {
     let liked = player.isLiked(song)
     Section {
       Button(liked ? "取消喜欢" : "喜欢", systemImage: liked ? "heart.slash" : "heart") { player.like(song) }
-      if song.platform == .cloud, cloud.account != nil {
+      if (song.platform == .cloud && cloud.account != nil) || (song.platform == .qq && player.musicAccounts?.qqSession != nil) {
         Button("添加到歌单", systemImage: "text.badge.plus") { sheet = .addToList }
       }
     }
@@ -79,10 +82,11 @@ private struct SongActions: ViewModifier {
     }
     Section {
       Button(qualityTitle(track), systemImage: "waveform") { sheet = .quality }
-      if song.platform == .cloud { Button("查看评论", systemImage: "text.bubble") { sheet = .comments } }
+      if song.remote != nil { Button("查看评论", systemImage: "text.bubble") { sheet = .comments } }
       Button("歌曲信息", systemImage: "info.circle") { sheet = .info }
     }
     Section {
+      QQTrackLinks(track:track) { sheet = .qq($0) }
       let people = (track?.artists ?? []).filter { $0.id != nil }
       if people.count == 1, let first = people.first, let id = first.id {
         Button("前往艺人", systemImage: "music.microphone") { sheet = .artist(CloudArtist(id: id, name: first.name)) }
@@ -203,6 +207,34 @@ enum QualityLevel {
 /// Picks one of the account's own playlists, or makes a new one, and adds the songs.
 struct AddToPlaylist: View {
   let songs: [Song]
+  @Environment(Player.self) private var player
+  @Environment(CloudConnection.self) private var cloud
+  @Environment(\.dismiss) private var dismiss
+  @State private var source: MusicPlatform?
+  var body: some View {
+    let net = songs.filter { $0.platform == .cloud }
+    let qq = songs.filter { $0.platform == .qq }
+    Group {
+      if !net.isEmpty && !qq.isEmpty && source == nil {
+        List {
+          Section("每次只添加所选平台的歌曲") {
+            Button("网易云音乐 · \(net.count) 首") { source = .cloud }.disabled(cloud.account == nil)
+            Button("QQ 音乐 · \(qq.count) 首") { source = .qq }.disabled(player.musicAccounts?.qqSession == nil)
+          }
+        }.navigationTitle("选择歌单平台").toolbar { Button("取消") { dismiss() } }
+      } else if net.isEmpty || source == .qq {
+        QQPlaylistEditor(songs:qq)
+      } else {
+        CloudPlaylistPicker(songs:net)
+      }
+    }
+    .onChange(of:cloud.account?.userID) { if !net.isEmpty { dismiss() } }
+    .onChange(of:ObjectIdentifier(player.qqLibrary)) { if !qq.isEmpty { dismiss() } }
+  }
+}
+
+private struct CloudPlaylistPicker: View {
+  let songs: [Song]
   @Environment(CloudConnection.self) private var cloud
   @Environment(\.dismiss) private var dismiss
   @State private var creating = false
@@ -244,9 +276,11 @@ struct AddToPlaylist: View {
       }
   }
   private func add(to list: CloudList) {
+    guard let owner = cloud.account?.userID else { return }
     working = list.id
     message = nil
     Task {
+      guard owner == cloud.account?.userID else { return }
       do {
         try await cloud.addSongs(songs, to: list.id)
         NotificationCenter.default.post(name: .playlistChanged, object: list.id)
@@ -278,8 +312,10 @@ struct CreatePlaylist: View {
         ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
         ToolbarItem(placement: .confirmationAction) {
           Button("创建") {
+            guard let owner = cloud.account?.userID else { return }
             working = true
             Task {
+              guard owner == cloud.account?.userID else { working = false; return }
               do {
                 let list = try await cloud.createList(
                   name: name.trimmingCharacters(in: .whitespacesAndNewlines), hidden: hidden)

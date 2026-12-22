@@ -1,6 +1,55 @@
 import SwiftUI
 
+extension Player {
+  var dailyMix: [Song] {
+    let qq = musicAccounts?.verified[.qq]
+    guard !qqLibrary.dailySongs.isEmpty else { return cloud.daily }
+    guard !cloud.daily.isEmpty else { return qqLibrary.dailySongs }
+    let cloudVIP = cloud.profile?.vip != nil
+    let ordered = Self.interleave(cloud.daily,qqLibrary.dailySongs)
+    return UnifiedSearch.grouped(ordered.compactMap(\.remote)).compactMap { group in
+      let best = [group.primary,group.alternate].compactMap { $0 }.max {
+        func score(_ track:MusicTrack) -> Int {
+          UnifiedSearch.preference(track,qqSignedIn:qq != nil,qqVIP:qq?.membership != nil,cloudVIP:cloudVIP)
+        }
+        return score($0) < score($1)
+      }
+      guard let best, let slot = OnlineCatalog.shared.slot(of:best.id) else { return nil }
+      return Song.find(slot)
+    }
+  }
+
+  func refreshQQDaily(force:Bool = false) async {
+    guard musicAccounts?.qqSession != nil else { return }
+    let state = qqLibrary
+    await state.refreshDaily(force:force) { try await self.qqCatalog.library(.daily) }
+  }
+
+  func refreshRecommendations() async {
+    async let qq: Void = refreshQQDaily(force:true)
+    await cloud.refresh()
+    await qq
+  }
+}
+
 struct Home: View {
+  @State private var picks = [QQPage.Item]()
+  @State private var picksFailed = false
+  @State private var picksRequest = UUID()
+
+  private func loadPicks() async {
+    let token = UUID()
+    picksRequest = token
+    do {
+      let items = try await QQCatalog().recommendedLists()
+      guard token == picksRequest, !Task.isCancelled else { return }
+      picks = items
+      picksFailed = false
+    } catch {
+      if token == picksRequest && !Task.isCancelled { picksFailed = true }
+    }
+  }
+
   let openHeart: () -> Void
   @Environment(Player.self) var player
   @Environment(CloudConnection.self) private var cloud
@@ -47,14 +96,28 @@ struct Home: View {
             Label(label, systemImage: "clock").font(.caption).foregroundStyle(.secondary).padding(.horizontal, Layout.margin)
           }
           DailyShelf(openHeart: openHeart)
+          if player.qqLibrary.dailyFailed {
+            RetryBanner(message:player.qqLibrary.dailySongs.isEmpty ? "QQ 音乐推荐加载失败" : "QQ 音乐更新失败，已保留上次推荐") {
+              await player.refreshQQDaily(force:true)
+            }.padding(.horizontal,Layout.margin)
+          }
           ThemeShelf()
-          if !cloud.recommended.isEmpty {
-            CloudListShelf(title: "推荐歌单", lists: cloud.recommended, width: min(174, g.size.width * 0.365))
+          if !cloud.recommended.isEmpty || !picks.isEmpty {
+            CloudListShelf(title: "推荐歌单", lists: cloud.recommended, width: min(174, g.size.width * 0.365),qqLists:picks)
+          }
+          if picksFailed {
+            Button("精选歌单加载失败，轻点重试") { Task { await loadPicks() } }.font(.footnote)
           }
           CloudListShelf(title: "排行榜", lists: charts, width: g.size.width * 0.3, shelfLimit: 4)
             .accessibilityIdentifier("homeCharts")
         }.padding(.top, 14).padding(.bottom, 28)
-      }.refreshable { await cloud.refresh() }
+      }.refreshable {
+        async let playlists: Void = loadPicks()
+        await player.refreshRecommendations()
+        await playlists
+      }
+        .task { if picks.isEmpty { await loadPicks() } }
+        .task(id:ObjectIdentifier(player.qqLibrary)) { await player.refreshQQDaily() }
     }
     .toolbar(.hidden, for: .navigationBar)
     .sheet(isPresented: $profile) { ProfileView().presentationDragIndicator(.visible) }
@@ -66,14 +129,17 @@ private struct DailyShelf: View {
   let openHeart: () -> Void
   @Environment(\.colorSchemeContrast) private var contrast
 
+  @Environment(Player.self) private var player
+  private var songs: [Song] { player.dailyMix }
   private var backdropID: Int? {
     #if DEBUG
       if ProcessInfo.processInfo.environment["TEST_DAILY_ARTWORK"] == "1" { return 1 }
     #endif
-    return cloud.daily.first?.id
+    return songs.first?.id
   }
 
   var body: some View {
+    let songs = self.songs
     VStack(spacing: 12) {
       NavigationLink {
         DailyCollection()
@@ -87,12 +153,12 @@ private struct DailyShelf: View {
               Text("每日推荐").font(.title2.bold())
               Image(systemName: "chevron.right").font(.footnote.bold())
             }
-            Text(cloud.daily.isEmpty ? (cloud.dailyLoading ? "正在加载…" : "为你挑选") : (cloud.dailyFailed || CloudConnection.dailyStale(cloud.dailyDate) ? "上次推荐" : "今日 · \(cloud.daily.count) 首"))
+            Text(songs.isEmpty ? (cloud.dailyLoading ? "正在加载…" : "为你挑选") : (!cloud.daily.isEmpty && (cloud.dailyFailed || CloudConnection.dailyStale(cloud.dailyDate)) ? "上次推荐" : "今日 · \(songs.count) 首"))
               .font(.subheadline).opacity(0.86)
           }.layoutPriority(1)
           Spacer(minLength: 0)
           ZStack {
-            if cloud.daily.isEmpty {
+            if songs.isEmpty {
               ForEach([2, 1, 0], id: \.self) { layer in
                 RoundedRectangle(cornerRadius: 18)
                   .fill(.white.opacity(layer == 0 ? 0.22 : 0.1))
@@ -107,7 +173,7 @@ private struct DailyShelf: View {
                   .offset(x: CGFloat(layer) * 9 - 9)
               }
             } else {
-              ForEach(Array(cloud.daily.prefix(3).enumerated().reversed()), id: \.offset) { index, song in
+              ForEach(Array(songs.prefix(3).enumerated().reversed()), id: \.offset) { index, song in
                 Artwork(id: song.id, radius: 13).frame(width: 92, height: 92)
                   .overlay(RoundedRectangle(cornerRadius: 13).stroke(.white.opacity(0.25), lineWidth: 0.5))
                   .shadow(color: .black.opacity(0.23), radius: 6, y: 3)
@@ -132,13 +198,14 @@ private struct DailyShelf: View {
         .clipShape(.rect(cornerRadius: 24))
         .contentShape(.rect(cornerRadius: 24))
       }.accessibilityIdentifier("dailyCollection")
+      let qqOnly = cloud.account == nil && player.musicAccounts?.verified[.qq] != nil
       Button(action: openHeart) {
         HStack(spacing: 13) {
           Image(systemName: "heart.fill").foregroundStyle(.white).font(.title2)
             .frame(width: 48, height: 48).background(.pink.gradient, in: Circle())
           VStack(alignment: .leading, spacing: 3) {
-            Text("心动模式").font(.headline)
-            Text("红心歌曲和相似推荐").font(.caption).foregroundStyle(.secondary)
+            Text(qqOnly ? "私人漫游" : "心动模式").font(.headline)
+            Text(qqOnly ? "根据听歌偏好推荐" : "红心歌曲和相似推荐").font(.caption).foregroundStyle(.secondary)
           }
           Spacer(minLength: 0)
           Image(systemName: "waveform").font(.title2).foregroundStyle(.pink)
@@ -166,69 +233,85 @@ private struct DailyCollection: View {
     }.navigationTitle("每日推荐").navigationBarTitleDisplayMode(.inline)
   }
 
+  @State private var source: MusicPlatform?
+  private var both: Bool { !cloud.daily.isEmpty && !player.qqLibrary.dailySongs.isEmpty }
+  private var songs: [Song] {
+    if both, let source { return source == .qq ? player.qqLibrary.dailySongs : cloud.daily }
+    return player.dailyMix
+  }
   private var dailyList: some View {
-    ScrollView {
-      if cloud.account == nil && cloud.daily.isEmpty {
-        CloudSignInPrompt(message: "登录后，查看网易云音乐为你准备的每日推荐。")
-      } else if cloud.daily.isEmpty {
+    let songs = self.songs
+    return ScrollView {
+      if songs.isEmpty && player.qqLibrary.refreshingDaily {
+        CatalogLoading(title:"正在加载每日推荐")
+      } else if cloud.account == nil && player.musicAccounts?.qqSession == nil && songs.isEmpty {
+        MusicSignInPrompt(message: "连接账号，每天收听为你挑选的歌曲。")
+      } else if songs.isEmpty {
         if cloud.dailyLoading {
           CatalogLoading(title: "正在加载每日推荐")
         } else {
           ContentUnavailableView {
-            Label(cloud.dailyFailed ? "每日推荐加载失败" : "今天暂无推荐", systemImage: "calendar")
+            Label(cloud.dailyFailed || player.qqLibrary.dailyFailed ? "每日推荐加载失败" : "今天暂无推荐", systemImage: "calendar")
           } actions: {
-            Button("重新加载") { Task { await cloud.refresh() } }
+            Button("重新加载") { Task { await player.refreshRecommendations() } }
           }
         }
       } else {
         VStack(alignment: .leading, spacing: 16) {
           HStack(alignment: .bottom, spacing: 16) {
-            if let first = cloud.daily.first {
+            if let first = songs.first {
               Artwork(id: first.id, radius: 16).frame(width: 104, height: 104)
                 .shadow(color: .black.opacity(0.16), radius: 9, y: 5)
             }
             VStack(alignment: .leading, spacing: 6) {
-              Text(cloud.dailyDate ?? .now, format: .dateTime.month(.wide).day()).font(.largeTitle.bold())
-              Text("网易云音乐 · \(cloud.daily.count) 首 · 每天 6:00 更新").font(.subheadline)
+              let qqCount = songs.filter { $0.platform == .qq }.count
+              Text((qqCount == songs.count ? player.qqLibrary.daily?.0 : cloud.dailyDate) ?? .now, format: .dateTime.month(.wide).day()).font(.largeTitle.bold())
+              Text("为你推荐 · \(songs.count) 首").font(.subheadline)
                 .foregroundStyle(.secondary)
             }
           }
-          if cloud.dailyFailed {
+          if player.qqLibrary.dailyFailed {
+            Button("QQ 音乐推荐更新失败，轻点重试") { Task { await player.refreshQQDaily(force:true) } }
+          }
+          if cloud.dailyFailed && !cloud.daily.isEmpty && (!both || source != .qq) {
             Label("更新失败，正在显示上次的推荐", systemImage: "exclamationmark.circle").font(.footnote)
           }
-          PlayAllBar(songs: cloud.daily, playTitle: "播放全部")
+          PlayAllBar(songs: songs, playTitle: "播放全部")
           LazyVStack(spacing: 0) {
-            ForEach(cloud.daily) { song in
-              SongRow(song: song, queue: cloud.daily, detail: cloud.dailyReasons[song.id])
+            ForEach(songs) { song in
+              SongRow(song: song, queue: songs, detail: song.platform == .qq ? song.artist : cloud.dailyReasons[song.id])
                 .padding(.vertical, 6)
                 .swipeActions {
-                  Button("不感兴趣", systemImage: "hand.thumbsdown") { dislike(song) }.tint(.gray)
+                  if song.platform == .cloud { Button("不感兴趣", systemImage: "hand.thumbsdown") { dislike(song) }.tint(.gray) }
                 }
                 .contextMenu {
-                  Button("不感兴趣", systemImage: "hand.thumbsdown") { dislike(song) }
+                  if song.platform == .cloud { Button("不感兴趣", systemImage: "hand.thumbsdown") { dislike(song) } }
                 }
-              if song != cloud.daily.last { Divider().padding(.leading, 64) }
+              if song != songs.last { Divider().padding(.leading, 64) }
             }
           }
         }.padding(20)
       }
     }.environment(\.queueSource, "每日推荐")
-      .refreshable { await cloud.refresh() }
+      .refreshable { await player.refreshRecommendations() }
       .toolbar {
-        if !cloud.daily.isEmpty {
+        if both { SourceMenu(source:$source).accessibilityIdentifier("dailySource") }
+        if !songs.isEmpty {
           Menu("更多", systemImage: "ellipsis.circle") {
             Button("批量选择", systemImage: "checklist") { selecting = true }
             Button("全部加入队列", systemImage: "text.line.last.and.arrowtriangle.forward") {
-              player.enqueue(cloud.daily)
+              player.enqueue(songs)
             }
-            Button("全部添加到歌单", systemImage: "text.badge.plus") { adding = true }
-            DownloadMenuItem(songs: cloud.daily)
-            NavigationLink { DailyHistory() } label: { Label("历史日推", systemImage: "calendar.badge.clock") }
+            Button("添加到歌单",systemImage:"text.badge.plus") { adding = true }
+            DownloadMenuItem(songs: songs)
+            if cloud.account != nil && (!both || source != .qq) {
+              NavigationLink { DailyHistory() } label: { Label("历史日推", systemImage: "calendar.badge.clock") }
+            }
           }.accessibilityIdentifier("dailyMore")
         }
       }
-      .sheet(isPresented: $selecting) { PickSongs(songs: cloud.daily) }
-      .sheet(isPresented: $adding) { AddToPlaylist(songs: cloud.daily) }
+      .sheet(isPresented: $selecting) { PickSongs(songs: songs) }
+      .sheet(isPresented: $adding) { NavigationStack { AddToPlaylist(songs:songs) } }
   }
 
   private func dislike(_ song: Song) {
@@ -425,7 +508,7 @@ private struct StylePicks: View {
           } else if songs.isEmpty {
             CatalogLoading(title: "正在挑选歌曲")
           } else {
-            Text("选自网易云歌单 · " + source).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+            Text("选自歌单 · " + source).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
             HStack {
               Button("换一批", systemImage: "arrow.triangle.2.circlepath") {
                 previous = Set(songs.map(\.id))
@@ -500,11 +583,12 @@ private struct PickSongs: View {
           ToolbarItemGroup(placement: .bottomBar) {
             Button("加入队列") { player.enqueue(picked); dismiss() }.disabled(ids.isEmpty)
             Spacer()
-            Button("添加到歌单") { adding = true }.disabled(ids.isEmpty)
+            Button("添加到歌单") { adding = true }
+              .disabled(ids.isEmpty)
             Spacer()
             Menu("下载") { DownloadMenuItem(songs: picked) }.disabled(ids.isEmpty)
           }
-        }.sheet(isPresented: $adding) { AddToPlaylist(songs: picked) }
+        }.sheet(isPresented: $adding) { NavigationStack { AddToPlaylist(songs:picked) } }
     }
   }
 }

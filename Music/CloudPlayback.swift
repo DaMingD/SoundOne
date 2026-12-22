@@ -242,8 +242,10 @@ extension CloudService: LibraryFeeds {
 
   func connected(_ browser: CloudBrowser) {
     guard let owner = accounts?.verified[.cloud] else { return }
+    let previous = service.browser?.id
     clearSession()
     service.browser = browser
+    if let previous, previous != browser.id { WKWebsiteDataStore.remove(forIdentifier:previous) { _ in } }
     sessionReady = true
     account = owner
     onOwner?(owner.userID)
@@ -655,7 +657,9 @@ extension CloudConnection {
 
   /// Creates a playlist on the account and shows it at the top of 创建的歌单.
   func createList(name: String, hidden: Bool) async throws -> CloudList {
+    let owner = cacheGeneration
     var made = try await service.createPlaylist(name: name, hidden: hidden)
+    guard owner == cacheGeneration else { throw ServiceError.superseded }
     if made.creator?.userId == nil, let me = account.flatMap({ Int64($0.userID) }) {
       made.creator = CloudList.Creator(userId: me, nickname: account?.nickname)
     }
@@ -665,13 +669,20 @@ extension CloudConnection {
   }
 
   func deleteList(_ id: Int64) async throws {
+    let owner = cacheGeneration
     try await service.deletePlaylist(id)
+    guard owner == cacheGeneration else { throw ServiceError.superseded }
     lists.removeAll { $0.id == id }
   }
 
   func renameList(_ id: Int64, name: String, description: String?) async throws {
+    let owner = cacheGeneration
     try await service.renamePlaylist(id, name: name)
-    if let description { try await service.describePlaylist(id, text: description) }
+    guard owner == cacheGeneration else { throw ServiceError.superseded }
+    if let description {
+      try await service.describePlaylist(id, text: description)
+      guard owner == cacheGeneration else { throw ServiceError.superseded }
+    }
     if let i = lists.firstIndex(where: { $0.id == id }) {
       var updated = CloudList(id: id, name: name)
       let old = lists[i]
@@ -686,27 +697,41 @@ extension CloudConnection {
 
   /// Saves or unsaves someone else's playlist, updating 收藏的歌单 at once.
   func setSaved(_ list: CloudList, _ on: Bool) async -> Bool {
-    let before = lists
-    if on, !lists.contains(where: { $0.id == list.id }) { lists.append(list) }
-    if !on { lists.removeAll { $0.id == list.id } }
-    let ok = await collections.toggle(.playlist, list.id, to: on) { [service] in
-      try await service.subscribePlaylist(list.id, on)
+    await updateSaved(list,on) { [service] in
+      try await service.subscribePlaylist(list.id,on)
     }
-    if !ok { lists = before }
+  }
+
+  func updateSaved(_ list:CloudList, _ on:Bool, send:@escaping () async throws -> Void) async -> Bool {
+    let owner = cacheGeneration
+    let position = lists.firstIndex { $0.id == list.id }
+    let previous = position.map { lists[$0] }
+    if on && position == nil { lists.append(list) }
+    if !on { lists.removeAll { $0.id == list.id } }
+    let ok = await collections.toggle(.playlist,list.id,to:on,send:send)
+    guard owner == cacheGeneration else { return false }
+    if !ok {
+      lists.removeAll { $0.id == list.id }
+      if let position, let previous { lists.insert(previous,at:min(position,lists.count)) }
+    }
     return ok
   }
 
   func addSongs(_ songs: [Song], to listID: Int64) async throws {
     let ids = songs.compactMap { $0.remote?.id.netEaseNumber }
     guard ids.count == songs.count else { throw ServiceError.wrongSource }
+    let owner = cacheGeneration
     try await service.editTracks(.add, playlist: listID, ids: ids)
+    guard owner == cacheGeneration else { throw ServiceError.superseded }
     bumpCount(listID, by: ids.count)
   }
 
   func removeSongs(_ songs: [Song], from listID: Int64) async throws {
     let ids = songs.compactMap { $0.remote?.id.netEaseNumber }
     guard ids.count == songs.count else { throw ServiceError.wrongSource }
+    let owner = cacheGeneration
     try await service.editTracks(.del, playlist: listID, ids: ids)
+    guard owner == cacheGeneration else { throw ServiceError.superseded }
     bumpCount(listID, by: -ids.count)
   }
 
@@ -720,10 +745,6 @@ struct CloudCover: View {
   let url: URL?
   let seed: String
   let side: CGFloat
-  private var tint: Color {
-    let hue = seed.utf8.reduce(0) { ($0 * 31 + Int($1)) % 360 }
-    return Color(hue: Double(hue) / 360, saturation: 0.57, brightness: 0.86)
-  }
   private struct CoverKey: Equatable {
     let url: URL?
     let size: Int
@@ -735,7 +756,7 @@ struct CloudCover: View {
       if let loaded, loaded.key == request {
         Image(uiImage: loaded.image).resizable().scaledToFill().accessibilityIdentifier("loadedCover")
       } else {
-        placeholder
+        RecordPlaceholder(seed:seed,side:side)
       }
     }.frame(width: side, height: side).clipShape(RoundedRectangle(cornerRadius: side * 0.13))
       .task(id: request) {
@@ -745,7 +766,16 @@ struct CloudCover: View {
         loaded = (request, image)
       }
   }
-  private var placeholder: some View {
+}
+
+struct RecordPlaceholder: View {
+  let seed: String
+  let side: CGFloat
+  private var tint: Color {
+    let hue = seed.utf8.reduce(0) { ($0 * 31 + Int($1)) % 360 }
+    return Color(hue: Double(hue) / 360, saturation: 0.57, brightness: 0.86)
+  }
+  var body: some View {
       ZStack {
         LinearGradient(
           colors: [tint.opacity(0.48), tint, tint.mix(with: .black, by: 0.44)],

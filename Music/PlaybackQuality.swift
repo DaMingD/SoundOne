@@ -111,7 +111,7 @@ struct TransitionSettings: Equatable {
   /// Whether `next` continues `previous` on the same album, in order.
   static func continuesAlbum(_ previous: MusicTrack?, _ next: MusicTrack?) -> Bool {
     guard let a = previous, let b = next, a.id.platform == b.id.platform,
-      let album = a.albumID, album == b.albumID,
+      (a.id.platform == .qq ? (a.qqAlbumMID != nil && a.qqAlbumMID == b.qqAlbumMID) : (a.albumID != nil && a.albumID == b.albumID)),
       let n = a.trackNumber, let m = b.trackNumber
     else { return false }
     let first = AlbumDisc.key(a.disc), second = AlbumDisc.key(b.disc)

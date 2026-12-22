@@ -14,7 +14,7 @@
 <p>
   <img src="https://img.shields.io/badge/Platform-iOS%2026%2B-000000?style=flat-square&logo=apple&logoColor=white" alt="Platform iOS 26+" />
   <img src="https://img.shields.io/badge/SwiftUI-Native-F05138?style=flat-square&logo=swift&logoColor=white" alt="SwiftUI" />
-  <img src="https://img.shields.io/badge/Version-0.2.0-FA2D48?style=flat-square" alt="Version 0.2.0" />
+  <img src="https://img.shields.io/badge/Version-0.2.2-FA2D48?style=flat-square" alt="Version 0.2.2" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square" alt="License GPL-3.0" /></a>
 </p>
 
@@ -64,9 +64,9 @@
 ## 核心特性
 
 ### 双平台听歌
-- 在个人中心分别登录网易云音乐和 QQ 音乐。QQ 音乐支持微信或手机 QQ 扫码，会员权益以所选账号为准。
+- 在个人中心分别登录网易云音乐和 QQ 音乐。QQ 音乐支持手机号验证码、微信扫码或手机 QQ 扫码，会员权益以所选账号为准。
 - 「综合」同时查询两边的歌曲。匹配到相同录音时，可在歌曲右侧选择音源。未登录 QQ 音乐时，「播放全部」跳过需要登录的 QQ 曲目。
-- 在「资料库 → QQ 音乐资料库」查看喜欢的歌曲、歌单、专辑和关注的歌手。今日推荐由 SoundOne 根据「猜你喜欢」生成。
+- 在「资料库」统一查看喜欢的歌曲、歌单、专辑和关注的歌手。每日推荐默认合并两个账号的推荐，可在筛选菜单里选择音源。
 - 两个平台的歌曲可以加入同一队列。QQ 音乐仅尝试保存确认允许免费下载的音质，在线可播放的歌曲可能无法下载。
 
 ### 播放引擎与音频衔接

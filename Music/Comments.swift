@@ -130,7 +130,9 @@ extension CloudService {
 struct SongComments: View {
   let song: Song
   var body: some View {
-    if let id = song.remote?.id.netEaseNumber {
+    if let track = song.remote, track.id.platform == .qq {
+      QQSongComments(track:track).id(track.id)
+    } else if let id = song.remote?.id.netEaseNumber {
       CommentsView(thread: .song(id), song: song).id(id)
     } else {
       ContentUnavailableView("暂无评论", systemImage: "text.bubble")
@@ -493,5 +495,254 @@ private struct CommentRow: View {
         player.show("点赞失败：\(StreamDeck.describe(error))")
       }
     }
+  }
+}
+
+enum QQDiscussion: Hashable {
+  case song(Int), playlist(Int)
+  var id: Int { switch self { case .song(let id), .playlist(let id): id } }
+  var type: Int { switch self { case .song: 1; case .playlist: 3 } }
+
+  func payload(text:String, reply:String?) throws -> [String:Any] {
+    let value = text.trimmingCharacters(in:.whitespacesAndNewlines)
+    guard id > 0, !value.isEmpty, reply?.isEmpty != true else { throw QQCatalog.Failure.malformed }
+    var fields: [String:Any] = ["BizType":type,"BizId":String(id),"Content":value]
+    fields["RepliedCmId"] = reply
+    return fields
+  }
+
+  static func accepted(_ body:[String:Any]) -> Bool {
+    guard let id = body["AddedCmId"] as? String, !id.isEmpty, id != "0" else { return false }
+    return body["SubCode"] as? Int == 0
+  }
+}
+
+struct QQCommentPage {
+  struct Reply: Identifiable {
+    let id: String
+    let author: String
+    let text: String
+  }
+  struct Entry: Identifiable {
+    let id: String
+    let author: String
+    let avatar: URL?
+    let text: String
+    let date: Date?
+    let likes: Int
+    let replies: Int
+    let preview: [Reply]
+  }
+  let items: [Entry]
+  let next: String?
+  let total: Int?
+
+  init(_ data: [String:Any]) throws {
+    guard let list = data["CommentList"] as? [String:Any] else { throw QQCatalog.Failure.malformed }
+    let rows = list["Comments"] as? [[String:Any]] ?? []
+    total = list["Total"] as? Int
+    var ids = Set<String>()
+    items = rows.compactMap { row in
+      guard let id = row["CmId"] as? String, !id.isEmpty,
+            let text = row["Content"] as? String, !text.isEmpty, ids.insert(id).inserted else { return nil }
+      let photo = (row["Avatar"] as? String).flatMap { URL(string:$0) }
+      var seen = Set<String>()
+      let preview = (row["SubComments"] as? [[String:Any]] ?? []).compactMap { child -> Reply? in
+        guard let key = child["CmId"] as? String, !key.isEmpty, seen.insert(key).inserted,
+              let text = child["Content"] as? String, !text.isEmpty else { return nil }
+        return Reply(id:key,author:child["Nick"] as? String ?? "QQ 音乐用户",text:text)
+      }
+      return Entry(id:id,author:row["Nick"] as? String ?? "QQ 音乐用户",
+                   avatar:photo?.scheme == "https" ? photo : nil,text:text,
+                   date:(row["PubTime"] as? NSNumber).map { Date(timeIntervalSince1970:$0.doubleValue) },
+                   likes:row["PraiseNum"] as? Int ?? 0,replies:row["ReplyCnt"] as? Int ?? 0,preview:preview)
+    }
+    if items.isEmpty && (!rows.isEmpty || (total ?? 0) > 0) { throw QQCatalog.Failure.malformed }
+    next = (list["HasMore"] as? NSNumber)?.boolValue == true ? rows.last?["SeqNo"] as? String : nil
+  }
+}
+
+struct QQSongComments: View {
+  let track: MusicTrack?
+  let playlist: Int?
+
+  init(track: MusicTrack) {
+    self.track = track
+    playlist = nil
+    _hot = State(initialValue:true)
+  }
+
+  init(playlist: Int) {
+    track = nil
+    self.playlist = playlist
+    _hot = State(initialValue:false)
+  }
+  @Environment(MusicAccounts.self) private var accounts
+  @State private var target: QQDiscussion?
+  @State private var composing = false
+  @State private var login = false
+  @State private var reply: QQCommentPage.Reply?
+  @State private var sent = false
+  private func write(_ entry:QQCommentPage.Reply? = nil) {
+    guard accounts.verified[.qq] != nil else { login = true; return }
+    reply = entry
+    composing = true
+  }
+  @State private var hot: Bool
+  @State private var rows = [QQCommentPage.Entry]()
+  @State private var total: Int?
+  @State private var page = 0
+  @State private var cursor: String?
+  @State private var failed = false
+  @State private var loading = true
+  @State private var retry = 0
+
+  var body: some View {
+    VStack(spacing:10) {
+      HStack {
+        if let total { Text("\(total) 条评论").font(.caption) }
+        Picker("评论排序",selection:$hot) {
+          Text("热门").tag(true)
+          Text("最新").tag(false)
+        }.pickerStyle(.segmented).frame(maxWidth:140)
+        Button("写评论",systemImage:"square.and.pencil") { write() }
+          .labelStyle(.iconOnly).frame(width:40,height:40).disabled(target == nil)
+      }
+      if sent { Text("评论已提交，展示时间以 QQ 音乐为准").font(.caption) }
+      ScrollView {
+        LazyVStack(alignment:.leading,spacing:14) {
+          ForEach(rows) { entry in
+            HStack(alignment:.top,spacing:10) {
+              AsyncImage(url:entry.avatar) { image in image.resizable().scaledToFill() }
+                placeholder: { Image(systemName:"person.crop.circle.fill").resizable().foregroundStyle(.secondary) }
+                .frame(width:32,height:32).clipShape(Circle())
+              VStack(alignment:.leading,spacing:5) {
+                HStack {
+                  Text(entry.author).lineLimit(1)
+                  Spacer()
+                  Label(String(entry.likes),systemImage:"hand.thumbsup")
+                }.font(.caption).foregroundStyle(.secondary)
+                Text(entry.text).font(.subheadline).fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+                ForEach(entry.preview) { child in
+                  Button { write(child) } label: {
+                    Text(child.author + "：" + child.text).font(.caption).multilineTextAlignment(.leading)
+                      .frame(maxWidth:.infinity,alignment:.leading).padding(10)
+                      .background(.quaternary,in:.rect(cornerRadius:10))
+                  }.buttonStyle(.plain).accessibilityHint("回复这条评论")
+                }
+                HStack {
+                  if let date = entry.date { Text(date,style:.date) }
+                  if entry.replies > 0 { Text("\(entry.replies) 条回复") }
+                  Spacer()
+                  Button("回复") { write(.init(id:entry.id,author:entry.author,text:entry.text)) }
+                    .frame(minWidth:44,minHeight:34)
+                }.font(.caption2).foregroundStyle(.secondary)
+              }
+            }
+            Divider()
+          }
+          Group {
+            if loading { ProgressView() }
+            else if failed { Button("评论加载失败，轻点重试") { retry += 1 } }
+            else if rows.isEmpty && hot { Button("暂无热门评论，查看最新") { hot = false } }
+            else if rows.isEmpty { Text("暂无评论").foregroundStyle(.secondary) }
+            else if cursor != nil { Button("加载更多评论") { page += 1 } }
+          }.frame(maxWidth:.infinity,minHeight:44)
+        }
+      }.id(hot)
+    }.padding(.horizontal,12)
+      .sheet(isPresented:$login) { QQAccountSheet() }
+      .sheet(isPresented:$composing) {
+        if let target, let user = accounts.verified[.qq]?.userID {
+          QQCommentComposer(target:target,reply:reply,user:user) {
+            sent = true
+            hot = false
+            page = 0; rows = []; cursor = nil; total = nil; retry += 1
+          }
+        }
+      }
+      .onChange(of:accounts.verified[.qq]?.userID) { composing = false; sent = false }
+      .onChange(of:hot) { page = 0; cursor = nil; rows = []; total = nil }
+      .task(id:"\(hot)-\(page)-\(retry)") {
+        loading = true
+        failed = false
+        let catalog = QQCatalog()
+        do {
+          if let playlist { target = .playlist(playlist) }
+          else if let track, target == nil {
+            if let id = track.qqSongID { target = .song(id) }
+            else {
+              let detail = try await catalog.detail(track.id)
+              try Task.checkCancellation()
+              target = detail.qqSongID.map(QQDiscussion.song)
+            }
+          }
+          guard let target else { throw QQCatalog.Failure.malformed }
+          let data = try await catalog.comments(target,hot:hot,page:page,cursor:cursor)
+          try Task.checkCancellation()
+          let known = Set(rows.map(\.id))
+          let fresh = data.items.filter { !known.contains($0.id) }
+          rows += fresh
+          total = data.total
+          cursor = fresh.isEmpty || cursor == data.next ? nil : data.next
+        } catch {
+          guard !Task.isCancelled else { return }
+          failed = true
+        }
+        loading = false
+      }
+  }
+}
+
+private struct QQCommentComposer: View {
+  let target: QQDiscussion
+  let reply: QQCommentPage.Reply?
+  let user: String
+  let sent: () -> Void
+  @Environment(Player.self) private var player
+  @Environment(\.dismiss) private var dismiss
+  @State private var draft = ""
+  @State private var sending = false
+  @State private var failed = false
+  @FocusState private var focused: Bool
+
+  var body: some View {
+    NavigationStack {
+      VStack(alignment:.leading,spacing:14) {
+        if let reply {
+          Text(reply.author + "：" + reply.text).font(.callout).foregroundStyle(.secondary).lineLimit(3)
+        }
+        TextField("写下你的想法",text:$draft,axis:.vertical)
+          .lineLimit(4...10).focused($focused).disabled(sending)
+        if failed { Text("QQ 音乐未确认提交，请先检查评论区再决定是否重试。").foregroundStyle(.secondary) }
+        Spacer()
+      }.padding().navigationTitle(reply == nil ? "发表评论" : "回复评论")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          ToolbarItem(placement:.cancellationAction) { Button("取消") { dismiss() }.disabled(sending) }
+          ToolbarItem(placement:.confirmationAction) {
+            if sending { ProgressView() }
+            else {
+              Button("发布") { sending = true }
+                .disabled(draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+            }
+          }
+        }
+    }.interactiveDismissDisabled(sending)
+      .onAppear { focused = true }
+      .task(id:sending) {
+        guard sending else { return }
+        defer { sending = false }
+        do {
+          let catalog = player.qqCatalog
+          guard let account = catalog.login?(),account.user == user else { throw ServiceError.invalidSession }
+          let body = try await catalog.rpc("music.globalComment.CommentWriteServer","AddComment",
+            target.payload(text:draft,reply:reply?.id),account:account)
+          guard QQDiscussion.accepted(body) else { throw QQCatalog.Failure.malformed }
+          try Task.checkCancellation()
+          sent()
+          dismiss()
+        } catch { failed = true }
+      }
   }
 }

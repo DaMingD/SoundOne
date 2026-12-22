@@ -10,6 +10,8 @@ struct QQSession: Codable {
   let method: QQLoginMethod
   let user: String
   let key: String
+  var phoneLoginType: Int? = nil
+  var loginLabel: String { phoneLoginType == nil ? method.rawValue + " 登录" : "手机号登录" }
   var encryptedUser: String? = nil
 
   var valid: Bool {
@@ -371,8 +373,68 @@ final class QQRedirectPolicy: NSObject, URLSessionTaskDelegate {
     case .wechat:
       data = try await api("music.login.LoginServer", "Login", params: ["code":result, "strAppid":Self.wxApp], methodID: "1")
     }
+    return try Self.credential(data, method:method)
+  }
+
+  enum SMSFailure: LocalizedError {
+    case challenge(URL), limited, invalid, rejected(Int)
+    var errorDescription: String? {
+      switch self {
+      case .challenge: "请先完成 QQ 音乐安全验证。收到短信后直接输入验证码，未收到可重新获取。"
+      case .limited: "请求过于频繁，请稍后再试。"
+      case .invalid: "请检查手机号和短信验证码。"
+      case .rejected(let code): "QQ 音乐未接受本次请求（\(code)），请检查验证码或更换登录方式。"
+      }
+    }
+  }
+
+  static func validPhone(_ phone: String) -> Bool {
+    phone.count == 11 && phone.first == "1" && phone.utf8.allSatisfy { (48...57).contains($0) }
+  }
+
+  static func phoneReply(_ bytes: Data) throws -> [String:Any] {
+    guard let root = try JSONSerialization.jsonObject(with:bytes) as? [String:Any],
+          let status = root["code"] as? Int else { throw Failure.response }
+    let result = root["req_0"] as? [String:Any]
+    guard let code = status == 0 ? result?["code"] as? Int : status else { throw Failure.response }
+    let body = result?["data"] as? [String:Any] ?? [:]
+    if code == 0 { return body }
+    if code == 100001 || code == 104604 { throw SMSFailure.limited }
+    if code == 20276, let text = body["securityURL"] as? String, let url = URL(string:text),
+       url.scheme == "https", url.user == nil, url.password == nil, url.port == nil || url.port == 443,
+       let host = url.host?.lowercased(), host.hasSuffix(".qq.com") || host.hasSuffix(".tencent.com") {
+      throw SMSFailure.challenge(url)
+    }
+    throw SMSFailure.rejected(code)
+  }
+
+  func phone(_ number: String, code: String?) async throws -> Data? {
+    guard Self.validPhone(number) else { throw SMSFailure.invalid }
+    var comm: [String:Any] = ["ct":11, "cv":20090008, "tmeLoginMethod":3, "format":"json"]
+    var params: [String:Any] = ["phoneNo":number]
+    if let code {
+      guard (4...8).contains(code.count), code.utf8.allSatisfy({ (48...57).contains($0) }) else { throw SMSFailure.invalid }
+      comm["tmeLoginType"] = 0
+      params["code"] = code
+      params["loginMode"] = 1
+    } else {
+      params["areaCode"] = "86"
+      params["tmeAppid"] = "qqmusic"
+    }
+    let req: [String:Any] = ["module":"music.login.LoginServer",
+      "method":code == nil ? "SendPhoneAuthCode" : "Login", "param":params]
+    let (bytes, _) = try await send("https://u.y.qq.com/cgi-bin/musicu.fcg", json:["comm":comm,"req_0":req])
+    let body = try Self.phoneReply(bytes)
+    guard code != nil else { return nil }
+    return try Self.credential(body, method:nil)
+  }
+
+  static func credential(_ data: [String:Any], method: QQLoginMethod?) throws -> Data {
+    let key = data["musickey"] as? String ?? ""
+    let type = data["loginType"] as? Int ?? (key.hasPrefix("W_X") ? 1 : 2)
     let user = (data["musicid"] as? NSNumber)?.stringValue ?? data["musicid"] as? String ?? ""
-    let login = QQSession(method: method, user: user, key: data["musickey"] as? String ?? "",
+    let login = QQSession(method: method ?? (type == 1 ? .wechat : .qq), user: user, key:key,
+                          phoneLoginType:method == nil ? type : nil,
                           encryptedUser: data["encryptUin"] as? String ?? data["encrypt_uin"] as? String)
     guard login.valid else { throw Failure.exchange }
     return try JSONEncoder().encode(login)
@@ -391,7 +453,9 @@ final class QQRedirectPolicy: NSObject, URLSessionTaskDelegate {
           root["code"] as? Int == 0, let body = root["data"] as? [String: Any],
           let creator = body["creator"] as? [String: Any] else { throw Failure.response }
     let name = (creator["nick"] as? String ?? creator["nickname"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    let photo = (creator["headpic"] as? String).flatMap { URL(string: $0) }
+    var parts = (creator["headpic"] as? String).flatMap { URLComponents(string:$0) }
+    if parts?.scheme == "http" { parts?.scheme = "https" }
+    let photo = parts?.url
     return MusicAccount(platform: .qq, userID: login.user, nickname: name.isEmpty ? "QQ 音乐用户" : name,
                         membership: nil, avatar: photo?.scheme == "https" ? photo : nil)
   }
@@ -415,6 +479,17 @@ extension QQSession {
   var cookie: String { "uin=\(user); qqmusic_uin=\(user); qm_keyst=\(key); qqmusic_key=\(key)" }
 }
 
+struct QQAvatar: View {
+  let account: MusicAccount
+  let side: CGFloat
+  var body: some View {
+    AsyncImage(url:account.avatar) { image in
+      image.resizable().scaledToFill()
+    } placeholder: { PlatformLogo(platform:.qq,side:side) }
+      .frame(width:side,height:side).clipShape(Circle())
+  }
+}
+
 struct QQAccountEntry: View {
   @Environment(MusicAccounts.self) private var accounts
   @State private var presented = false
@@ -423,11 +498,12 @@ struct QQAccountEntry: View {
     let account = accounts.verified[.qq]
     Button { presented = true } label: {
       HStack(spacing: 12) {
-        PlatformLogo(platform: .qq)
+        if let account { QQAvatar(account:account,side:36) }
+        else { PlatformLogo(platform:.qq) }
         VStack(alignment: .leading, spacing: 3) {
           Text("QQ 音乐").font(.headline)
           Text(account.map { [$0.nickname, $0.membership].compactMap { $0 }.joined(separator: " · ") }
-               ?? (accounts.restoringQQ ? "正在恢复登录…" : accounts.qqIssue ?? "使用 QQ 或微信扫码登录"))
+               ?? (accounts.restoringQQ ? "正在恢复登录…" : accounts.qqIssue ?? "未连接"))
             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
         Spacer()
@@ -452,13 +528,20 @@ struct QQAccountSheet: View {
   @State private var issue: String?
   @State private var retry = false
   @State private var includeAppFriends = false
+  @State private var scanned = false
+  @State var switching = false
+  @State private var phoneForm = false
+  @State private var resendAfter = Date.distantPast
 
   var body: some View {
     NavigationStack {
       ScrollView {
         VStack(spacing: 18) {
-          if let method {
-            Text("用\(method.rawValue)扫一扫").font(.title2.bold())
+          if phoneForm {
+            QQPhoneForm(resendAfter:$resendAfter) { phoneForm = false; switching = false }
+            Button("更换登录方式") { phoneForm = false }
+          } else if let method {
+            Text(method == .wechat ? "用微信摄像头扫码" : "用 QQ 扫一扫").font(.title2.bold())
             Text("请确认授权对象为 QQ 音乐").foregroundStyle(.secondary)
             ZStack {
               RoundedRectangle(cornerRadius: 20).fill(.white)
@@ -471,6 +554,19 @@ struct QQAccountSheet: View {
             }.aspectRatio(1, contentMode: .fit).frame(maxWidth: 260)
               .overlay(RoundedRectangle(cornerRadius: 20).stroke(.quaternary))
             Text(status).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            if method == .wechat, let image, !scanned {
+              VStack(alignment:.leading, spacing:10) {
+                Text("微信不支持长按或从相册识别此码。").font(.subheadline.bold())
+                Text("① 选「隔空投送」，只发到自己的 Mac 或 iPad，打开图片。\n② 用本机微信「扫一扫」对准另一块屏幕。\n③ 确认授权后回到听一，无需刷新。")
+                  .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal:false, vertical:true)
+                let code = Image(uiImage:image)
+                ShareLink(item:code, preview:SharePreview("QQ 音乐登录码", image:code)) {
+                  Label("将二维码传到自己的设备", systemImage:"square.and.arrow.up")
+                    .frame(maxWidth:.infinity, minHeight:32)
+                }.buttonStyle(.bordered).accessibilityIdentifier("wechatTransfer")
+                Text("请勿转发给他人，登录后删除图片。").font(.caption).foregroundStyle(.secondary)
+              }.padding(14).background(.quaternary, in:.rect(cornerRadius:16))
+            }
             if method == .qq {
               Toggle("QQ 兼容授权", isOn: Binding(
                 get: { includeAppFriends },
@@ -482,34 +578,50 @@ struct QQAccountSheet: View {
             Button("刷新二维码") { start(method) }.accessibilityIdentifier("qqRefresh")
             Button("更换登录方式") { start(nil) }.accessibilityIdentifier("qqBack")
           } else {
-            PlatformLogo(platform: .qq, side: 68)
-            if let account = accounts.verified[.qq] {
+            if let account = accounts.verified[.qq], !switching {
+              QQAvatar(account:account,side:88)
               Text(account.nickname).font(.title2.bold())
               if let membership = account.membership {
                 Label(membership, systemImage: "crown.fill").font(.subheadline.bold()).foregroundStyle(.orange)
               }
-              Text("切换账号").font(.headline).padding(.top, 12)
+              if let session = accounts.qqSession {
+                Text(session.loginLabel + " · 音乐号 " + account.userID).font(.subheadline).foregroundStyle(.secondary)
+              }
+              QQProfileLinks()
+              Button("切换账号") { switching = true }.buttonStyle(.bordered)
+              if let issue { Text(issue) }
+              Button("退出 QQ 音乐", role:.destructive) { confirm = true }
             } else {
-              Text("连接 QQ 音乐").font(.title2.bold())
+              PlatformLogo(platform:.qq, side:68)
+              Text(switching ? "切换账号" : "连接 QQ 音乐").font(.title2.bold())
+              if switching, let current = accounts.verified[.qq] {
+                Text("当前账号 · " + current.nickname).font(.headline)
+                Text("新账号验证成功后再切换，取消会保留当前账号。").font(.footnote).foregroundStyle(.secondary)
+              }
               Text("选择你在 QQ 音乐使用的登录方式，会员权益跟随对应账号。")
                 .foregroundStyle(.secondary).multilineTextAlignment(.center)
-            }
-            if accounts.restoringQQ { ProgressView("正在恢复登录…") }
-            else {
-              if let message = issue ?? accounts.qqIssue {
-                Text(message).foregroundStyle(.secondary)
-                Button("重新验证") { retry.toggle() }
-              }
-              ForEach(QQLoginMethod.allCases) { option in
-                Button { start(option) } label: {
-                  Label(option.rawValue + " 扫码登录", systemImage: "qrcode.viewfinder")
-                    .font(.headline).frame(maxWidth: .infinity, minHeight: 38)
-                }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
-                  .tint(option == .qq ? .blue : .green)
-                  .accessibilityIdentifier(option == .qq ? "qqScan" : "wechatScan")
-              }
-              if accounts.verified[.qq] != nil || accounts.qqIssue != nil {
-                Button("退出 QQ 音乐", role: .destructive) { confirm = true }.padding(.top)
+              if accounts.restoringQQ { ProgressView("正在恢复登录…") }
+              else {
+                if let message = issue ?? accounts.qqIssue {
+                  Text(message).foregroundStyle(.secondary)
+                  Button("重新验证") { retry.toggle() }
+                }
+                Button { phoneForm = true } label: {
+                  Label("手机号登录", systemImage:"iphone").font(.headline).frame(maxWidth:.infinity,minHeight:38)
+                }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule).accessibilityIdentifier("qqPhone")
+                ForEach(QQLoginMethod.allCases) { option in
+                  Button { start(option) } label: {
+                    Label(option.rawValue + " 扫码登录", systemImage: "qrcode.viewfinder")
+                      .font(.headline).frame(maxWidth: .infinity, minHeight: 38)
+                  }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+                    .tint(option == .qq ? .blue : .green)
+                    .accessibilityIdentifier(option == .qq ? "qqScan" : "wechatScan")
+                }
+                Text("微信扫码需要另一块屏幕展示二维码，可使用自己的 Mac 或 iPad。")
+                  .font(.footnote).foregroundStyle(.secondary).accessibilityIdentifier("wechatScreenHint")
+                if switching { Button("取消切换") { switching = false } } else if accounts.qqIssue != nil {
+                  Button("退出 QQ 音乐", role: .destructive) { confirm = true }.padding(.top)
+                }
               }
             }
           }
@@ -532,6 +644,7 @@ struct QQAccountSheet: View {
 
   private func start(_ new: QQLoginMethod?) {
     attempt = UUID()
+    scanned = false
     image = nil
     failed = false
     issue = nil
@@ -558,12 +671,32 @@ struct QQAccountSheet: View {
       image = picture
       status = "等待扫码"
       let deadline = ContinuousClock.now.advanced(by: .seconds(180))
+      var interruptions = 0
       while ContinuousClock.now < deadline {
-        let progress = try await service.poll(qr)
+        guard token == attempt, !Task.isCancelled else { return }
+        if method == .wechat && phase != .active {
+          try await Task.sleep(for:.milliseconds(350))
+          continue
+        }
+        let progress: QQAccountService.Poll
+        do {
+          progress = try await service.poll(qr)
+          interruptions = 0
+        } catch let error as URLError where method == .wechat && interruptions < 3 &&
+          [.cancelled, .networkConnectionLost, .notConnectedToInternet].contains(error.code) {
+          try Task.checkCancellation()
+          guard token == attempt else { return }
+          interruptions += 1
+          status = "正在恢复扫码状态…"
+          try await Task.sleep(for:.seconds(1))
+          continue
+        }
         guard token == attempt, !Task.isCancelled else { return }
         switch progress {
-        case .waiting: break
-        case .scanned: status = "已扫码，请在手机上确认"
+        case .waiting: status = scanned ? "已扫码，请在手机上确认" : "等待扫码"
+        case .scanned:
+          scanned = true
+          status = "已扫码，请在手机上确认"
         case .authorized(let value):
           image = nil
           status = "正在验证账号…"
@@ -571,6 +704,7 @@ struct QQAccountSheet: View {
           guard token == attempt, !Task.isCancelled else { return }
           try await accounts.connect(data, using: service)
           guard token == attempt, !Task.isCancelled else { return }
+          switching = false
           start(nil)
           return
         }
@@ -790,5 +924,75 @@ struct QQAccountSheet: View {
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     finish(.failure(QQAccountService.Failure.response))
+  }
+}
+
+private struct QQPhoneForm: View {
+  @Environment(MusicAccounts.self) private var accounts
+  @Binding var resendAfter: Date
+  let done: () -> Void
+  @State private var number = ""
+  @State private var code = ""
+  @State private var message = ""
+  @State private var challenge: URL?
+  @State private var action: Bool?
+  @State private var sent = ""
+  @State private var service = QQAccountService()
+
+  @ViewBuilder private var fields: some View {
+    Text("手机号登录").font(.title2.bold())
+    Text("使用 QQ 音乐绑定的中国大陆手机号").foregroundStyle(.secondary)
+    HStack {
+      Text("+86")
+      TextField("手机号", text:$number).keyboardType(.numberPad).textContentType(.telephoneNumber)
+        .onChange(of:number) {
+          number = String(number.filter { $0.isASCII && $0.isNumber }.prefix(11))
+          code = ""; challenge = nil; message = ""
+        }
+    }.padding().background(.quaternary,in:.rect(cornerRadius:14))
+    HStack {
+      TextField("短信验证码", text:$code).keyboardType(.numberPad).textContentType(.oneTimeCode)
+      TimelineView(.periodic(from:.now, by:1)) { tick in
+        let seconds = Int(ceil(resendAfter.timeIntervalSince(tick.date)))
+        Button(seconds > 0 ? "\(seconds) 秒" : "获取验证码") { action = false }
+          .disabled(seconds > 0 || !QQAccountService.validPhone(number))
+          .accessibilityIdentifier("qqSendSMS")
+      }
+    }.padding().background(.quaternary,in:.rect(cornerRadius:14))
+    if let challenge { Link("前往安全验证",destination:challenge) }
+    if !message.isEmpty { Text(message).font(.callout).foregroundStyle(.secondary) }
+    if action != nil { ProgressView() }
+    Button("登录") { action = true }.buttonStyle(.borderedProminent)
+      .disabled(number.isEmpty || sent != number || !(4...8).contains(code.count))
+  }
+
+  var body: some View {
+    VStack(spacing:18) { fields }.disabled(action != nil)
+      .task(id:action) {
+        guard let verify = action else { return }
+        defer { action = nil }
+        challenge = nil
+        message = ""
+        do {
+          let data = try await service.phone(number,code:verify ? code : nil)
+          try Task.checkCancellation()
+          if let data {
+            try await accounts.connect(data,using:service)
+            try Task.checkCancellation()
+            code = ""
+            done()
+          } else {
+            sent = number
+            resendAfter = Date().addingTimeInterval(60)
+            message = "验证码已发送"
+          }
+        } catch let failure as QQAccountService.SMSFailure {
+          if case .challenge(let url) = failure { challenge = url; sent = number }
+          if case .limited = failure { resendAfter = Date().addingTimeInterval(60) }
+          message = failure.localizedDescription
+        } catch {
+          message = verify ? "登录验证失败，请检查验证码或重试。" : "短信请求失败，请稍后重试。"
+        }
+      }
   }
 }

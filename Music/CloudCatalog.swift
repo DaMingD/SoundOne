@@ -174,6 +174,7 @@ extension CloudService {
   }
 
   struct SearchPage: Sendable {
+    var qqItems: [QQPage.Item] = []
     var unavailable: [String] = []
     var songs: [MusicTrack] = []
     var lyrics: [LyricHit] = []
@@ -192,7 +193,7 @@ extension CloudService {
     var idlePages = 0
     var count: Int {
       songs.count + lyrics.count + albums.count + artists.count + lists.count + mvs.count + users.count
-        + radios.count
+        + radios.count + qqItems.count
     }
   }
 
@@ -205,6 +206,7 @@ extension CloudService {
       return fresh.count
     }
     var fresh = add(&current.songs, next.songs)
+    fresh += add(&current.qqItems, next.qqItems)
     fresh += add(&current.lyrics, next.lyrics)
     fresh += add(&current.albums, next.albums)
     fresh += add(&current.artists, next.artists)

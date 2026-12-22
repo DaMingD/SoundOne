@@ -7,6 +7,8 @@ struct ProfileView: View {
   @AppStorage("theme") private var theme = 0
   @Environment(MusicAccounts.self) private var accounts
   @State private var edit = false
+  @State private var switchCloud = false
+  @State private var switchQQ = false
   #if DEBUG
     @State private var storage = UserDefaults.standard.bool(forKey: "previewStorage")
   #endif
@@ -17,6 +19,16 @@ struct ProfileView: View {
         Section("音乐账号") {
           CloudEntry()
           QQAccountEntry()
+          if !accounts.verified.isEmpty {
+            Menu("切换账号",systemImage:"person.2") {
+              if let net = accounts.verified[.cloud] {
+                Button("网易云音乐 · " + net.nickname) { switchCloud = true }
+              }
+              if let qq = accounts.verified[.qq] {
+                Button("QQ 音乐 · " + qq.nickname) { switchQQ = true }
+              }
+            }.accessibilityIdentifier("switchMusicAccount")
+          }
           if accounts.verified[.cloud] != nil {
             NavigationLink {
               AccountDetail()
@@ -86,6 +98,8 @@ struct ProfileView: View {
           Button("关闭", systemImage: "xmark") { dismiss() }.accessibilityIdentifier("close")
         }
       }
+      .sheet(isPresented:$switchCloud) { CloudSignInSheet() }
+      .sheet(isPresented:$switchQQ) { QQAccountSheet(switching:true) }
       .fullScreenCover(isPresented: $edit) { WelcomeView { edit = false } }
     }.preferredColorScheme(theme == 0 ? nil : theme == 1 ? .light : .dark)
   }

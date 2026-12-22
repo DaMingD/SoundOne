@@ -28,6 +28,7 @@ import SwiftUI
   private var generation = 0
   private(set) var localFallback = false
   private struct Recent {
+    let category: String
     let term: String
     let page: CloudService.SearchPage
     let expires: ContinuousClock.Instant
@@ -68,7 +69,8 @@ import SwiftUI
     moreFailure = nil
     guard !input.term.isEmpty else { return }
     recent.removeAll { $0.expires <= .now }
-    if input.category == "综合", !retrying, let hit = recent.first(where: { $0.term == input.term }) {
+    let cacheable = input.category == "综合" || input.category == "QQ 音乐"
+    if cacheable, !retrying, let hit = recent.first(where: { $0.term == input.term && $0.category == input.category }) {
       page = hit.page
       return
     }
@@ -76,9 +78,9 @@ import SwiftUI
       let value = try await fetch()
       guard token == generation, !Task.isCancelled else { return }
       page = value
-      if input.category == "综合", value.count > 0, value.unavailable.isEmpty {
-        recent.removeAll { $0.term == input.term }
-        recent.insert(Recent(term: input.term, page: value, expires: .now.advanced(by: .seconds(90))), at: 0)
+      if cacheable, value.count > 0, value.unavailable.isEmpty {
+        recent.removeAll { $0.term == input.term && $0.category == input.category }
+        recent.insert(Recent(category:input.category,term: input.term, page: value, expires: .now.advanced(by: .seconds(90))), at: 0)
         recent = Array(recent.prefix(8))
       }
     } catch {
@@ -153,23 +155,29 @@ struct MusicSearch: View {
   @State private var resultsState = SearchResults()
   @State private var qqResults = SearchResults()
   @State private var retry = 0
+  private var combined: Bool {
+    shows("歌曲") || ["艺人","专辑"].contains(category) || (accounts.verified[.qq] != nil && category == "歌单")
+  }
   private var qqInput: SearchResults.Request {
-    .init(term: category == "综合" ? key : "", category:"QQ 音乐", owner:accounts.verified[.qq]?.userID, retry:retry)
+    .init(term: combined ? key : "", category:shows("歌曲") ? "QQ 音乐" : category, owner:accounts.verified[.qq]?.userID, retry:retry)
   }
   private var partialQQ: SearchResults? {
-    category == "综合" && qqResults.request == qqInput ? qqResults : nil
+    combined && qqResults.request == qqInput ? qqResults : nil
   }
   private var retryNeeded: Bool {
     resultsState.needsRetry(input) || partialQQ?.failure != nil
   }
   private var visiblePage: CloudService.SearchPage? {
     let main = input == resultsState.request ? resultsState.page : nil
-    guard category == "综合" else { return main }
+    guard combined else { return main }
     let extra = partialQQ?.page
     guard main != nil || extra != nil else { return nil }
     var result = main ?? .init(more:false)
     if let extra {
       var ids = Set(result.songs.map(\.id))
+      result.more = result.more || extra.more
+      result.total = nil
+      result.qqItems = extra.qqItems
       result.songs += extra.songs.filter { ids.insert($0.id).inserted }
     }
     if resultsState.failure != nil { result.unavailable.append("网易云音乐") }
@@ -177,11 +185,12 @@ struct MusicSearch: View {
     return result
   }
   private var input: SearchResults.Request {
-    .init(term: key, category: category, owner: category == "QQ 音乐" ? accounts.verified[.qq]?.userID : player.cloud.account?.userID, retry: retry)
+    .init(term: key, category: category, owner: player.cloud.account?.userID, retry: retry)
   }
   @State private var hqOnly = false
+  @State private var songSource: MusicPlatform?
   @FocusState private var focused: Bool
-  private let categories = ["综合", "歌曲", "QQ 音乐", "歌词", "艺人", "专辑", "歌单", "MV", "用户", "播客"]
+  private let categories = ["综合", "歌曲", "歌词", "艺人", "专辑", "歌单", "MV", "用户", "播客"]
   private func type(_ category: String) -> CloudService.SearchType? {
     switch category {
     case "歌曲": .songs
@@ -210,7 +219,6 @@ struct MusicSearch: View {
   private func shows(_ name: String) -> Bool { category == "综合" || category == name }
 
   private func search(_ term: String, _ category: String) async throws -> CloudService.SearchPage {
-    if category == "QQ 音乐" { return try await player.qqCatalog.searchPage(term, offset: 0) }
     let service = player.cloud.service
     if let kind = type(category) { return try await service.searchPage(term, kind, offset: 0) }
     return try await service.combinedSearch(term)
@@ -218,15 +226,18 @@ struct MusicSearch: View {
 
   private func loadMore() async {
     let request = input
-    if request.category == "QQ 音乐" {
-      await resultsState.append(request) { offset in
-        try await player.qqCatalog.searchPage(request.term, offset: offset)
-      }
-      return
-    }
     guard let kind = type(request.category) else { return }
+    async let extra: Void = appendQQ(qqInput)
     await resultsState.append(request) { offset in
       try await player.cloud.service.searchPage(request.term, kind, offset: offset)
+    }
+    await extra
+  }
+
+  private func appendQQ(_ request: SearchResults.Request) async {
+    guard !request.term.isEmpty else { return }
+    await qqResults.append(request) { offset in
+      try await player.qqCatalog.searchPage(request.term,offset:offset,category:request.category)
     }
   }
 
@@ -267,7 +278,7 @@ struct MusicSearch: View {
             CatalogLoading(title: "正在加载热门搜索")
           }
         } else {
-          if category != "QQ 音乐" && focused && !hints.isEmpty { hintChips }
+          if focused && !hints.isEmpty { hintChips }
           ScrollView(.horizontal) {
             HStack {
               ForEach(categories, id: \.self) { cat in
@@ -294,7 +305,7 @@ struct MusicSearch: View {
       .task(id: focused ? key : "") {
         hints = []
         let term = key
-        guard category != "QQ 音乐", focused, !term.isEmpty else { return }
+        guard focused, !term.isEmpty else { return }
         do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
         let values = (try? await player.cloud.service.suggestions(term)) ?? []
         guard !Task.isCancelled, term == key, focused else { return }
@@ -304,9 +315,10 @@ struct MusicSearch: View {
         let request = qqInput
         await qqResults.load(request) {
           if focused { try await Task.sleep(for:.milliseconds(550)) }
-          return try await player.qqCatalog.searchPage(request.term, offset:0)
+          return try await player.qqCatalog.searchPage(request.term, offset:0,category:request.category)
         }
       }
+      .onChange(of:key) { songSource = nil }
       .task(id: input) {
         let request = input
         await resultsState.load(request, local: {
@@ -391,7 +403,7 @@ struct MusicSearch: View {
   }
 
   @ViewBuilder private var results: some View {
-    let overview = category == "综合"
+    let overview = combined
     let waiting = overview && ((partialQQ?.page == nil && partialQQ?.failure == nil) ||
       (resultsState.page == nil && resultsState.failure == nil))
     let visible = visiblePage
@@ -401,7 +413,7 @@ struct MusicSearch: View {
       ContentUnavailableView {
         Label("搜索失败", systemImage: "wifi.exclamationmark")
       } description: {
-        Text(overview ? failure + " QQ 音乐也暂时无法加载。" : failure)
+        Text(overview ? "搜索暂时不可用，请稍后重试。" : failure)
       } actions: {
         Button("重试") { retry += 1 }
       }.frame(maxWidth: .infinity).padding(.top, 40)
@@ -409,16 +421,15 @@ struct MusicSearch: View {
       if waiting {
         HStack {
           ProgressView().controlSize(.small)
-          Text(partialQQ?.page == nil ? "正在搜索 QQ 音乐…" : "正在搜索网易云音乐…").font(.footnote).foregroundStyle(.secondary)
+          Text("正在查找更多结果…").font(.footnote).foregroundStyle(.secondary)
         }.padding(.horizontal,20)
       }
-      let songs = hqOnly ? resultsState.lossless : resultsState.songs
       if resultsState.localFallback {
         RetryBanner(message: "网易云搜索暂不可用（405），先显示本机匹配的歌曲。") {
           retry += 1
         }.padding(.horizontal, Layout.margin)
       } else if !result.unavailable.isEmpty {
-        RetryBanner(message: result.unavailable.joined(separator: "、") + "暂未加载") {
+        RetryBanner(message: "部分结果暂未加载") {
           retry += 1
         }.padding(.horizontal, Layout.margin)
       } else if result.count == 0 {
@@ -430,10 +441,13 @@ struct MusicSearch: View {
           Button("重新搜索") { retry += 1 }
         }.frame(maxWidth: .infinity).padding(.top, 40)
       }
+      if category == "艺人" && !result.qqItems.isEmpty {
+        QQCollectionStrip(title:"相关艺人",items:result.qqItems)
+      }
       if shows("艺人") && !result.artists.isEmpty {
         VStack(alignment: .leading, spacing: 12) {
           Text(category == "综合" ? "最佳结果" : "艺人").font(Layout.section)
-          ForEach(result.artists) { artist in
+          ForEach(result.artists.prefix(category == "综合" ? 1 : result.artists.count)) { artist in
             NavigationLink {
               CloudArtistView(artist: artist).onAppear { commit() }
             } label: {
@@ -454,37 +468,24 @@ struct MusicSearch: View {
           }
         }.padding(.horizontal, 20)
       }
-      if category == "QQ 音乐" && accounts.verified[.qq] == nil {
-        VStack(alignment: .leading, spacing: 10) {
-          Text("当前仅显示 QQ 音乐联想结果，登录后可搜索更多歌曲并播放。").font(.footnote).foregroundStyle(.secondary)
-          QQAccountEntry()
-        }.padding(.horizontal, Layout.margin)
-      }
-      if (category == "QQ 音乐" || shows("歌曲")) && !result.songs.isEmpty {
+      if shows("歌曲") && !result.songs.isEmpty {
         VStack(alignment: .leading, spacing: 8) {
           HStack {
-            if category == "QQ 音乐" {
-              Text("QQ 音乐 · 歌曲").font(Layout.section).accessibilityIdentifier("qqSongResults")
-            } else {
-              Button {
-                category = "歌曲"
-                focused = false
-              } label: {
-                SectionTitle(title: "歌曲", arrow: category == "综合")
-              }.buttonStyle(.plain)
-            }
+            Button {
+              category = "歌曲"
+              focused = false
+            } label: {
+              SectionTitle(title: "歌曲", arrow: category == "综合")
+            }.buttonStyle(.plain)
             Spacer()
-            Toggle(isOn: $hqOnly) { Text(category == "QQ 音乐" ? "无损" : "无损 / Hi-Res").font(.caption) }.toggleStyle(.button)
+            if Set(result.songs.map(\.id.platform)).count > 1 {
+              SourceMenu(source:$songSource).accessibilityIdentifier("songSourcePicker")
+            }
+            Toggle(isOn: $hqOnly) { Text("无损 / Hi-Res").font(.caption) }.toggleStyle(.button)
               .buttonStyle(.bordered).controlSize(.small).tint(.orange).accessibilityIdentifier("hqOnly")
           }
-          if overview {
-            UnifiedSongs(tracks:result.songs, term:key, hqOnly:hqOnly, commit:commit)
-              .id([key, input.owner ?? "", qqInput.owner ?? ""])
-          } else {
-            if songs.isEmpty { Text("当前结果中没有无损或 Hi-Res 歌曲").font(.footnote).foregroundStyle(.secondary) }
-            if songs.count > 1 { PlayAllBar(songs: songs, playTitle: "播放全部").simultaneousGesture(TapGesture().onEnded { commit() }) }
-            SongList(songs: songs).simultaneousGesture(TapGesture().onEnded { commit() })
-          }
+          UnifiedSongs(tracks:result.songs, term:key, hqOnly:hqOnly, commit:commit, source:$songSource)
+            .id([key, category, input.owner ?? "", qqInput.owner ?? ""])
         }.padding(.horizontal, 20)
       }
       if category == "歌词" {
@@ -504,8 +505,17 @@ struct MusicSearch: View {
         }.padding(.horizontal, 20)
       }
       if category == "综合" {
-        if !result.albums.isEmpty {
-          shelf("专辑") { ForEach(result.albums) { CloudAlbumTile(album: $0, width: 118) } }
+        let related = UnifiedSearch.related(result.songs,term:key)
+        if !related.artists.isEmpty {
+          QQCollectionStrip(title:"相关艺人",items:related.artists)
+        }
+        if !result.albums.isEmpty || !related.albums.isEmpty {
+          shelf("专辑") {
+            ForEach(0..<max(result.albums.count,related.albums.count),id:\.self) { i in
+              if i < related.albums.count { QQItemLink(item:related.albums[i],width:118) }
+              if i < result.albums.count { CloudAlbumTile(album:result.albums[i],width:118) }
+            }
+          }
         }
         if !result.lists.isEmpty {
           shelf("歌单") { ForEach(result.lists) { CloudListTile(list: $0, width: 118) } }
@@ -515,10 +525,13 @@ struct MusicSearch: View {
         }
       } else if ["专辑", "歌单", "MV"].contains(category) {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), alignment: .top)], spacing: 20) {
-          if category == "专辑" {
-            ForEach(result.albums) { CloudAlbumTile(album: $0, width: 160) }
-          } else if category == "歌单" {
-            ForEach(result.lists) { CloudListTile(list: $0, width: 160) }
+          if category == "专辑" || category == "歌单" {
+            let count = category == "专辑" ? result.albums.count : result.lists.count
+            ForEach(0..<max(count,result.qqItems.count),id:\.self) { i in
+              if i < result.qqItems.count { QQItemLink(item:result.qqItems[i],width:160) }
+              if category == "专辑", i < result.albums.count { CloudAlbumTile(album:result.albums[i],width:160) }
+              if category == "歌单", i < result.lists.count { CloudListTile(list:result.lists[i],width:160) }
+            }
           } else {
             ForEach(result.mvs) { MVTile(mv: $0, width: 165) }
           }
@@ -528,15 +541,15 @@ struct MusicSearch: View {
       } else if category == "播客" {
         VStack(spacing: 4) { ForEach(result.radios) { RadioRow(radio: $0) } }.padding(.horizontal, 20)
       }
-      if (category == "QQ 音乐" || type(category) != nil) && result.count > 0 && result.more {
-        if let error = resultsState.moreFailure {
+      if type(category) != nil && result.count > 0 && result.more {
+        if let error = resultsState.moreFailure ?? partialQQ?.moreFailure {
           Text(error).font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 20)
         }
         Button(resultsState.loadingMore ? "正在加载…" : resultsState.moreFailure == nil ? "加载更多" : "重试加载") { Task { await loadMore() } }
-          .disabled(resultsState.loadingMore).frame(maxWidth: .infinity).padding(.vertical, 8)
+          .disabled(resultsState.loadingMore || partialQQ?.loadingMore == true).frame(maxWidth: .infinity).padding(.vertical, 8)
           .accessibilityIdentifier("searchMore")
-          .task(id: result.cursor) {
-            if resultsState.moreFailure == nil && result.idlePages == 0 && (!hqOnly || category != "歌曲") { await loadMore() }
+          .task(id: [result.cursor,partialQQ?.page?.cursor ?? -1]) {
+            if !waiting && partialQQ?.moreFailure == nil && resultsState.moreFailure == nil && result.idlePages == 0 && (!hqOnly || category != "歌曲") { await loadMore() }
           }
       }
       if let total = result.total, type(category) != nil {
@@ -634,16 +647,43 @@ enum UnifiedSearch {
       if index < cloud.count { interleaved.append(cloud[index]) }
       if index < qq.count && (index > 0 || !firstQQ) { interleaved.append(qq[index]) }
     }
+    return grouped(SongSearchOrder.ranked(interleaved, term:term))
+  }
+
+  static func grouped(_ ordered:[MusicTrack]) -> [Match] {
     var groups = [Match]()
+    var byTitle = [String:[Int]]()
     var seen = Set<TrackID>()
-    for track in SongSearchOrder.ranked(interleaved, term:term) where seen.insert(track.id).inserted {
-      if let index = groups.firstIndex(where: { $0.alternate == nil && sameRecording($0.primary, track) }) {
+    for track in ordered where seen.insert(track.id).inserted {
+      let title = key(track.title)
+      if let index = byTitle[title]?.first(where: { groups[$0].alternate == nil && sameRecording(groups[$0].primary, track) }) {
         groups[index].alternate = track
       } else {
+        byTitle[title,default:[]].append(groups.count)
         groups.append(Match(primary:track))
       }
     }
     return groups
+  }
+
+  static func related(_ tracks:[MusicTrack], term:String) -> (artists:[QQPage.Item], albums:[QQPage.Item]) {
+    var artists = [QQPage.Item](), albums = [QQPage.Item]()
+    var seen = Set<QQSection>()
+    for track in tracks where track.id.platform == .qq {
+      for artist in track.artists ?? [] {
+        guard let mid = artist.qqMID, QQCatalog.valid(mid), seen.insert(.singer(mid)).inserted else { continue }
+        artists.append(.artist(mid,artist.name))
+      }
+      if let mid = track.qqAlbumMID, QQCatalog.valid(mid), let name = track.album, !name.isEmpty,
+         seen.insert(.album(mid)).inserted {
+        albums.append(.album(mid,name))
+      }
+    }
+    func best(_ items:[QQPage.Item]) -> [QQPage.Item] {
+      let query = key(term)
+      return Array((items.filter { key($0.name) == query } + items.filter { key($0.name) != query }).prefix(4))
+    }
+    return (best(artists),best(albums))
   }
 
   static func preference(_ track: MusicTrack, qqSignedIn: Bool, qqVIP: Bool, cloudVIP: Bool) -> Int {
@@ -664,6 +704,7 @@ private struct UnifiedSongs: View {
   @Environment(Player.self) private var player
   @Environment(MusicAccounts.self) private var accounts
   @State private var presentLogin = false
+  @Binding var source: MusicPlatform?
   @State private var selections = [TrackID:TrackID]()
   @State private var groups = [UnifiedSearch.Match]()
 
@@ -681,7 +722,7 @@ private struct UnifiedSongs: View {
     }
     return groups.compactMap { group in
       let choices = [group.primary, group.alternate].compactMap { $0 }.filter {
-        !hqOnly || QualityPolicy.rank($0.maxLevel ?? "") >= QualityPolicy.rank("lossless")
+        (source == nil || $0.id.platform == source) && (!hqOnly || QualityPolicy.rank($0.maxLevel ?? "") >= QualityPolicy.rank("lossless"))
       }
       let id = group.primary.id
       guard let track = choices.first(where: { selections[id] == $0.id }) ?? choices.max(by: { score($0) < score($1) }),
@@ -693,18 +734,18 @@ private struct UnifiedSongs: View {
   var body: some View {
     let list = rows
     let guest = accounts.verified[.qq] == nil
-    let queue = list.map(\.song).filter { !guest || $0.platform != .qq }
+    let queue = list.map(\.song).filter { (!guest || $0.platform != .qq) && $0.remote?.unplayable == nil }
     VStack(alignment:.leading, spacing:8) {
       if hqOnly && list.isEmpty { Text("当前结果中没有无损或 Hi-Res 歌曲").font(.footnote).foregroundStyle(.secondary) }
-      if tracks.contains(where: { $0.id.platform == .qq }) && accounts.verified[.qq] == nil {
-        QQAccountEntry()
-      }
       if queue.count > 1 { PlayAllBar(songs:queue, playTitle:"播放全部").simultaneousGesture(TapGesture().onEnded { commit() }) }
       LazyVStack(spacing:0) {
         ForEach(list) { row in
           HStack(spacing:6) {
             let needsLogin = guest && row.song.platform == .qq
-            SongRow(song:row.song, queue:queue, loginAction:needsLogin ? { presentLogin = true } : nil)
+            let blocked = row.song.remote?.unplayable
+            SongRow(song:row.song, queue:queue, loginAction:needsLogin ? { presentLogin = true } : blocked.map { reason in
+              { player.show(reason.isEmpty ? "当前音源暂不可播放，请尝试其他版本" : reason) }
+            })
               .simultaneousGesture(TapGesture().onEnded { commit() })
             if row.choices.count > 1 {
               Menu {
@@ -719,13 +760,12 @@ private struct UnifiedSongs: View {
                   }.disabled(track.id.platform == .qq && accounts.verified[.qq] == nil)
                 }
               } label: {
-                HStack(spacing:3) {
-                  Text(row.song.platform == .qq ? "QQ" : "网易云")
-                  Image(systemName:"chevron.down")
-                }.font(.caption).frame(minWidth:52,minHeight:44)
+                Image(systemName:"arrow.left.arrow.right.circle")
+                  .frame(width:40,height:44).accessibilityLabel("切换音源")
               }.accessibilityIdentifier("searchSources")
-            } else {
-              Text(needsLogin ? "QQ · 需登录" : row.song.platform == .qq ? "QQ" : "网易云").font(.caption).foregroundStyle(.secondary)
+            } else if needsLogin {
+              Image(systemName:"lock").font(.caption).foregroundStyle(.secondary)
+                .accessibilityLabel("登录后播放")
             }
           }.padding(.vertical,6)
           if row.id != list.last?.id { Divider().padding(.leading,64) }
@@ -733,6 +773,9 @@ private struct UnifiedSongs: View {
       }
     }
     .sheet(isPresented:$presentLogin) { QQAccountSheet() }
-    .onChange(of:tracks, initial:true) { groups = UnifiedSearch.matches(tracks, term:term) }
+    .onChange(of:tracks, initial:true) {
+      if let source, !tracks.contains(where:{ $0.id.platform == source }) { self.source = nil }
+      groups = UnifiedSearch.matches(tracks, term:term)
+    }
   }
 }

@@ -889,3 +889,108 @@ extension RoundLiveTests {
     print("SO33 QQ cache bytes",usage.audio)
   }
 }
+
+extension RoundLiveTests {
+  func testQQArtworkCommentsAndDiscovery() async throws {
+    let catalog = QQCatalog()
+    let matches = try await catalog.suggestions("红色高跟鞋 白允y")
+    let hit = try XCTUnwrap(matches.first { $0.title == "红色高跟鞋" && $0.artist == "白允y" })
+    let song = try await catalog.detail(hit.id)
+    let cover = try XCTUnwrap(song.artwork)
+    let image = await OnlineCatalog.image(cover,size:600,cached:false)
+    XCTAssertNotNil(image)
+    let id = try XCTUnwrap(song.qqSongID)
+    for hot in [true,false] {
+      let page = try await catalog.comments(song.id,songID:id,hot:hot,page:0,cursor:nil)
+      print("QQ LIVE comments",hot,page.items.count)
+      XCTAssertFalse(page.items.isEmpty)
+      if let cursor = page.next {
+        let more = try await catalog.comments(song.id,songID:id,hot:hot,page:1,cursor:cursor)
+        XCTAssertTrue(more.items.contains { item in !page.items.contains { $0.id == item.id } })
+      }
+    }
+    let lists = try await catalog.recommendedLists()
+    print("QQ LIVE playlists",lists.count)
+    let url = try XCTUnwrap(lists.first?.cover)
+    let art = await OnlineCatalog.image(url,size:160,cached:false)
+    XCTAssertNotNil(art)
+  }
+}
+
+extension RoundLiveTests {
+  func testQQArtistAndAlbumJourney() async throws {
+    let catalog = QQCatalog()
+    let singer = QQSection.singer("000hNnWC3kko2c")
+    let album = QQSection.album("002dOge41xlS8x")
+    async let profile = catalog.profileInfo(singer)
+    async let info = catalog.profileInfo(album)
+    async let tracks = catalog.detailPage(album,tab:.hot,offset:0)
+    let (bio,release,disc) = try await (profile,info,tracks)
+    XCTAssertFalse(bio.summary.isEmpty)
+    XCTAssertEqual(release.artists.first?.id,singer)
+    XCTAssertTrue(release.facts.contains("2009-08-19"))
+    XCTAssertEqual(disc.tracks.count,10)
+    XCTAssertNil(disc.next)
+    let song = try XCTUnwrap(disc.tracks.first { $0.title == "红色高跟鞋" })
+    XCTAssertEqual(song.trackNumber,4)
+    XCTAssertEqual(song.qqAlbumMID,"002dOge41xlS8x")
+    XCTAssertEqual(song.artists?.first?.qqMID,"000hNnWC3kko2c")
+    XCTAssertEqual(disc.tracks.compactMap(\.trackNumber),Array(1...10))
+    XCTAssertTrue(zip(disc.tracks,disc.tracks.dropFirst()).allSatisfy { TransitionSettings.continuesAlbum($0,$1) })
+    async let hot = catalog.detailPage(singer,tab:.hot,offset:0)
+    async let latest = catalog.detailPage(singer,tab:.latest,offset:0)
+    async let albums = catalog.detailPage(singer,tab:.albums,offset:0)
+    let (hits,new,first) = try await (hot,latest,albums)
+    XCTAssertFalse(hits.tracks.isEmpty)
+    XCTAssertFalse(new.tracks.isEmpty)
+    let offset = try XCTUnwrap(first.next)
+    let rest = try await catalog.detailPage(singer,tab:.albums,offset:offset)
+    XCTAssertTrue((first.items + rest.items).contains { $0.id == album })
+    print("QQ detail pages",hits.tracks.count,new.tracks.count,first.items.count,rest.items.count)
+  }
+}
+
+extension RoundLiveTests {
+  func testQQArtistSearchAndAlbums() async throws {
+    let catalog = QQCatalog()
+    for name in ["陈奕迅","Linkin Park"] {
+      let search = try await catalog.searchPage(name,offset:0,category:"艺人")
+      let artist = try XCTUnwrap(search.qqItems.first { $0.name.lowercased() == name.lowercased() })
+      async let profile = catalog.profileInfo(artist.id)
+      async let albums = catalog.detailPage(artist.id,tab:.albums,offset:0)
+      let (bio,page) = try await (profile,albums)
+      let first = try XCTUnwrap(page.items.first)
+      let detail = try await catalog.profileInfo(first.id)
+      print("QQ artist live",name,bio.summary.count,page.items.count,detail.facts.count)
+      XCTAssertFalse(detail.facts.isEmpty)
+    }
+  }
+}
+
+extension RoundLiveTests {
+  func testQQPlaylistAndDiscussion() async throws {
+    let catalog = QQCatalog()
+    let picks = try await catalog.recommendedLists()
+    guard case .playlist(let id) = picks.first?.id else { return XCTFail("缺少推荐歌单") }
+    let (info,first) = try await catalog.playlist(id,offset:0)
+    XCTAssertFalse(try XCTUnwrap(info).title.isEmpty)
+    XCTAssertFalse(first.tracks.isEmpty)
+    var page = first
+    var count = page.tracks.count
+    for _ in 0..<3 {
+      guard let next = page.next else { break }
+      let (_,more) = try await catalog.playlist(id,offset:next)
+      XCTAssertFalse(more.tracks.isEmpty)
+      XCTAssertNotEqual(page.tracks.first?.id,more.tracks.first?.id)
+      if let offset = more.next { XCTAssertGreaterThan(offset,next) }
+      count += more.tracks.count
+      page = more
+    }
+    for hot in [true,false] {
+      _ = try await catalog.comments(.playlist(id),hot:hot,page:0,cursor:nil)
+    }
+    let hot = try await catalog.comments(.song(97773),hot:true,page:0,cursor:nil)
+    XCTAssertFalse(hot.items.isEmpty)
+    print("QQ playlist",id,count,info?.total ?? 0,"reply previews",hot.items.flatMap(\.preview).count)
+  }
+}

@@ -62,12 +62,13 @@ import XCTest
     app.segmentedControls.buttons["风格推荐"].tap()
     XCTAssertTrue(app.buttons["民谣"].waitForExistence(timeout: 3))
     app.segmentedControls.buttons["默认推荐"].tap()
-    XCTAssertTrue(app.staticTexts["登录网易云音乐"].waitForExistence(timeout: 3))
+    XCTAssertTrue(app.buttons["connectMusic"].waitForExistence(timeout: 3))
     app.navigationBars.buttons.firstMatch.tap()
     app.buttons["heartMode"].tap()
     XCTAssertTrue(app.buttons["radioChannels"].waitForExistence(timeout: 5))
     XCTAssertTrue(app.tabBars.buttons["漫游"].isSelected)
-    XCTAssertTrue(app.staticTexts["登录网易云音乐"].exists)
+    XCTAssertTrue(app.buttons["connectMusic"].exists)
+    XCTAssertFalse(app.buttons["openQQ"].exists)
   }
 
   func testGuest() {
@@ -94,13 +95,14 @@ extension WelcomeTests {
     XCTAssertTrue(app.buttons["playAll"].waitForExistence(timeout: 25))
     app.navigationBars.buttons.firstMatch.tap()
     tabs["漫游"].tap()
-    XCTAssertTrue(app.staticTexts["登录网易云音乐"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["connectMusic"].waitForExistence(timeout: 5))
     tabs["资料库"].tap()
     for id in [0, 1] {
       XCTAssertTrue(app.buttons["library-\(id)"].waitForExistence(timeout: 3))
     }
     XCTAssertFalse(app.buttons["editPins"].exists)
-    XCTAssertTrue(app.staticTexts["登录网易云音乐"].exists)
+    XCTAssertTrue(app.buttons["connectMusic"].exists)
+    XCTAssertFalse(app.buttons["openQQ"].exists)
   }
 }
 
@@ -442,8 +444,14 @@ extension WelcomeTests {
     app.buttons["qqScan"].tap()
     XCTAssertTrue(app.images["qqCode"].waitForExistence(timeout: 25))
     app.buttons["qqBack"].tap()
+    XCTAssertTrue(app.staticTexts["wechatScreenHint"].exists)
     app.buttons["wechatScan"].tap()
     XCTAssertTrue(app.images["qqCode"].waitForExistence(timeout: 35))
+    XCTAssertTrue(app.buttons["wechatTransfer"].waitForExistence(timeout: 4))
+    XCUIDevice.shared.press(.home)
+    app.activate()
+    XCTAssertTrue(app.images["qqCode"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["wechatTransfer"].exists)
     app.buttons["closeQQ"].tap()
     app.buttons["skip"].tap()
     openProfile(app)
@@ -463,16 +471,11 @@ extension WelcomeTests {
     let field = app.textFields["searchInput"]
     field.tap()
     field.typeText("七里香")
-    let tab = app.buttons["scope-QQ 音乐"]
-    XCTAssertTrue(tab.waitForExistence(timeout: 5))
-    tab.tap()
-    XCTAssertTrue(app.staticTexts["qqSongResults"].waitForExistence(timeout: 35))
-    XCTAssertTrue(app.buttons["openQQ"].exists)
-    app.buttons["openQQ"].tap()
-    XCTAssertTrue(app.buttons["qqScan"].waitForExistence(timeout: 4))
-    app.buttons["closeQQ"].tap()
-    app.buttons["scope-综合"].tap()
-    XCTAssertFalse(app.staticTexts["qqSongResults"].exists)
+    XCTAssertTrue(app.buttons["scope-歌曲"].waitForExistence(timeout:5))
+    XCTAssertFalse(app.buttons["scope-QQ 音乐"].exists)
+    XCTAssertTrue(app.buttons["songSourcePicker"].waitForExistence(timeout:35))
+    XCTAssertFalse(app.buttons["openQQ"].exists)
+    snapshot("统一搜索",app)
   }
 }
 
@@ -481,11 +484,15 @@ extension WelcomeTests {
     let app = launch()
     app.buttons["skip"].tap()
     app.tabBars.buttons["资料库"].tap()
-    let entry = app.buttons["qqLibrary"]
+    XCTAssertTrue(app.buttons["connectMusic"].waitForExistence(timeout:5))
+    XCTAssertFalse(app.buttons["qqLibrary"].exists)
+    XCTAssertFalse(app.buttons["openQQ"].exists)
+    snapshot("游客资料库",app)
+    app.buttons["connectMusic"].tap()
+    let entry = app.buttons["openQQ"]
     XCTAssertTrue(entry.waitForExistence(timeout:5))
     entry.tap()
-    XCTAssertTrue(app.navigationBars["QQ 音乐资料库"].waitForExistence(timeout:5))
-    app.buttons["openQQ"].tap()
+    XCTAssertTrue(app.buttons["qqPhone"].waitForExistence(timeout:5))
     XCTAssertTrue(app.buttons["wechatScan"].waitForExistence(timeout:5))
     XCTAssertTrue(app.buttons["qqScan"].exists)
     app.buttons["closeQQ"].tap()
@@ -518,10 +525,133 @@ extension WelcomeTests {
     let field = app.textFields["searchInput"]
     field.tap()
     field.typeText("七里香\n")
+    let picker = app.buttons["songSourcePicker"]
+    guard picker.waitForExistence(timeout:40) else { return XCTFail("未加载双平台结果") }
+    XCTAssertFalse(app.buttons["openQQ"].exists)
+    picker.tap()
+    app.buttons["QQ 音乐"].firstMatch.tap()
+    XCTAssertTrue(picker.wait(for: \.label, toEqual: "QQ 音乐", timeout: 4))
     let original = app.buttons.matching(NSPredicate(format:"identifier BEGINSWITH 'song-' AND label CONTAINS '周杰伦'")).firstMatch
     XCTAssertTrue(original.waitForExistence(timeout:40))
     original.tap()
     XCTAssertTrue(app.buttons["wechatScan"].waitForExistence(timeout:6))
     app.buttons["closeQQ"].tap()
+  }
+}
+
+extension WelcomeTests {
+  func testQQPhoneEntryWithoutSMS() {
+    let app = launch()
+    XCTAssertTrue(app.buttons["openQQ"].waitForExistence(timeout:6))
+    app.buttons["openQQ"].tap()
+    app.buttons["qqPhone"].tap()
+    let send = app.buttons["qqSendSMS"]
+    XCTAssertTrue(send.waitForExistence(timeout:4))
+    XCTAssertFalse(send.isEnabled)
+    XCTAssertTrue(app.textFields["短信验证码"].exists)
+    app.buttons["更换登录方式"].tap()
+    XCTAssertTrue(app.buttons["wechatScan"].waitForExistence(timeout:4))
+  }
+}
+
+extension WelcomeTests {
+  func testSongCategoryHasBothSources() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    app.tabBars.buttons.element(boundBy:4).tap()
+    let field = app.textFields["searchInput"]
+    field.tap()
+    field.typeText("十年\n")
+    let songs = app.buttons["scope-歌曲"]
+    XCTAssertTrue(songs.waitForExistence(timeout:6))
+    songs.tap()
+    let picker = app.buttons["songSourcePicker"]
+    XCTAssertTrue(picker.waitForExistence(timeout:40))
+    XCTAssertFalse(app.buttons["openQQ"].exists)
+    picker.tap()
+    app.buttons["QQ 音乐"].firstMatch.tap()
+    XCTAssertTrue(picker.wait(for: \.label, toEqual: "QQ 音乐", timeout: 4))
+    picker.tap()
+    app.buttons["网易云"].firstMatch.tap()
+    XCTAssertTrue(picker.wait(for: \.label, toEqual: "网易云音乐", timeout: 4))
+  }
+}
+
+extension WelcomeTests {
+  func testQQAlbumToArtistAndReleases() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    app.tabBars.buttons.element(boundBy:4).tap()
+    let field = app.textFields["searchInput"]
+    field.tap()
+    field.typeText("若你碰到他\n")
+    let scope = app.buttons["scope-专辑"]
+    XCTAssertTrue(scope.waitForExistence(timeout:5))
+    scope.tap()
+    let album = app.buttons["qqItem-若你碰到他"].firstMatch
+    XCTAssertTrue(album.waitForExistence(timeout:30))
+    album.tap()
+    let singer = app.buttons["qqAlbumArtist"].firstMatch
+    XCTAssertTrue(singer.waitForExistence(timeout:30))
+    XCTAssertTrue(app.staticTexts.matching(NSPredicate(format:"label CONTAINS '共 10 首'")).firstMatch.waitForExistence(timeout:20))
+    XCTAssertFalse(app.staticTexts["NEW"].exists)
+    XCTAssertFalse(app.buttons["openQQ"].exists)
+    snapshot("QQAlbum",app)
+    singer.tap()
+    let tabs = app.segmentedControls["qqArtistTabs"]
+    XCTAssertTrue(tabs.waitForExistence(timeout:6))
+    XCTAssertFalse(app.buttons["openQQ"].exists)
+    snapshot("QQArtist",app)
+    tabs.buttons["最新"].tap()
+    tabs.buttons["专辑"].tap()
+    let first = app.buttons.matching(NSPredicate(format:"identifier BEGINSWITH 'qqItem-'")).firstMatch
+    XCTAssertTrue(first.waitForExistence(timeout:25))
+    _ = app.images.matching(identifier:"loadedCover").element(boundBy:2).waitForExistence(timeout:6)
+    snapshot("QQReleases",app)
+    first.tap()
+    XCTAssertTrue(app.navigationBars["专辑"].waitForExistence(timeout:6))
+  }
+}
+
+extension WelcomeTests {
+  func testQQPlaylistGuestDiscussion() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    app.tabBars.buttons["新发现"].tap()
+    let first = app.buttons.matching(NSPredicate(format:"identifier BEGINSWITH 'qqItem-'")).firstMatch
+    guard first.waitForExistence(timeout:30) else { return XCTFail("未显示推荐歌单") }
+    first.tap()
+    let comments = app.buttons["qqPlaylistComments"]
+    guard comments.waitForExistence(timeout:10) else { return XCTFail("未找到歌单评论") }
+    _ = app.images["loadedCover"].firstMatch.waitForExistence(timeout:10)
+    XCTAssertFalse(app.buttons["openQQ"].exists)
+    snapshot("QQPlaylist",app)
+    comments.tap()
+    XCTAssertTrue(app.navigationBars["歌单评论"].waitForExistence(timeout:5))
+    let write = app.buttons["写评论"]
+    XCTAssertTrue(write.waitForExistence(timeout:5))
+    XCTAssertTrue(app.buttons["最新"].firstMatch.isSelected)
+    snapshot("QQDiscussion",app)
+    write.tap()
+    XCTAssertTrue(app.buttons["qqPhone"].waitForExistence(timeout:5))
+  }
+}
+
+extension WelcomeTests {
+  func testFavoriteLibrarySearchAsGuest() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    app.tabBars.buttons["资料库"].tap()
+    let favorites = app.buttons["library-0"]
+    XCTAssertTrue(favorites.waitForExistence(timeout:5))
+    favorites.tap()
+    XCTAssertTrue(app.staticTexts["还没有喜欢的歌曲"].waitForExistence(timeout:5))
+    let field = app.searchFields.firstMatch
+    if !field.waitForExistence(timeout:2) || !field.isHittable { app.swipeDown() }
+    XCTAssertTrue(field.waitForExistence(timeout:5))
+    field.tap()
+    field.typeText("Beyond")
+    XCTAssertTrue(app.staticTexts["还没有喜欢的歌曲"].waitForNonExistence(timeout:5))
+    snapshot("收藏搜索",app)
   }
 }

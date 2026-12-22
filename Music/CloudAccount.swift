@@ -119,17 +119,20 @@ func withTimeout<T: Sendable>(
 
 /// The signed-in NetEase avatar, or a neutral symbol when signed out or still loading.
 struct AccountAvatar: View {
+  @Environment(MusicAccounts.self) private var accounts
   @Environment(CloudConnection.self) private var cloud
   var side: CGFloat = 36
   var body: some View {
+    let qq = cloud.account == nil ? accounts.verified[.qq] : nil
     let url = cloud.profile?.avatar ?? cloud.account?.avatar
     ZStack {
       Image(systemName: "person.crop.circle.fill").resizable().scaledToFit()
         .foregroundStyle(.pink.gradient)
-      if let url { RemoteImage(url: url, size: side > 60 ? 300 : 120) }
+      if let qq { QQAvatar(account:qq,side:side) }
+      else if let url { RemoteImage(url: url, size: side > 60 ? 300 : 120) }
     }.frame(width: side, height: side).clipShape(Circle())
       .overlay(alignment: .bottomTrailing) {
-        if cloud.profile?.vip != nil && side >= 30 {
+        if (cloud.profile?.vip != nil || qq?.membership != nil) && side >= 30 {
           Image(systemName: "crown.fill").font(.system(size: side * 0.24)).foregroundStyle(.yellow)
             .padding(side * 0.06).background(.black.opacity(0.75), in: Circle())
             .offset(x: side * 0.06, y: side * 0.06)
@@ -178,8 +181,12 @@ struct AccountHeader: View {
   var body: some View {
     VStack(spacing: 7) {
       let qq = accounts.verified[.qq]
-      if cloud.account == nil, qq != nil { PlatformLogo(platform: .qq, side: 78) }
-      else { AccountAvatar(side: 78) }
+      if let qq, cloud.account != nil {
+        HStack(spacing:20) {
+          AccountAvatar(side:70)
+          QQAvatar(account:qq,side:70)
+        }
+      } else { AccountAvatar(side:78) }
       Text(cloud.profile?.nickname ?? cloud.account?.nickname ?? qq?.nickname ?? "未登录").font(.title2.bold())
         .padding(.top, 4).accessibilityIdentifier("accountName")
       if cloud.account != nil {
@@ -189,6 +196,10 @@ struct AccountHeader: View {
               .background(.quaternary, in: Capsule())
           }
           if let vip = cloud.profile?.vip { VIPBadge(vip: vip) }
+        }
+        if let qq {
+          Text(["QQ 音乐",qq.nickname,qq.membership].compactMap { $0 }.joined(separator:" · "))
+            .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
         }
         if cloud.pending.contains(.profile) && cloud.profile == nil {
           Text("正在同步账号资料…").font(.footnote).foregroundStyle(.secondary)

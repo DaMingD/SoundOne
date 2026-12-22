@@ -276,7 +276,7 @@ final class OnlineCatalog: @unchecked Sendable {
     if let local, let saved = Self.localCover(local, size: size) {
       guard await DownloadCenter.center(item.id.platform).coverURL(for: item.id) == local else { return nil }
       image = saved
-    } else if let base = item.artwork, let fetched = await Self.image(base, size: size) {
+    } else if let base = item.artwork, let fetched = await Self.image(base, size: size, priority: !thumbnail) {
       image = fetched
     } else { return nil }
     guard !Task.isCancelled, track(id)?.artwork == item.artwork else { return nil }
@@ -318,17 +318,39 @@ final class OnlineCatalog: @unchecked Sendable {
   /// through `CoverNetwork`: identical requests share one fetch, the total number in flight is
   /// capped, and other hosts are tried one by one after a short delay instead of all at once.
   /// `cached: false` skips the memory and disk caches (tests use it to exercise the network).
-  static func image(_ base: URL, size: Int, cached: Bool = true) async -> UIImage? {
+  private static let qqHosts: Set<String> = ["y.gtimg.cn","y.qq.com","qpic.y.qq.com","music-file.y.qq.com","p.qpic.cn","qlogo1.store.qq.com"]
+
+  func thumbnailPreview(_ id:Int) -> UIImage? {
+    guard let base = track(id)?.artwork, let parts = URLComponents(url:base,resolvingAgainstBaseURL:false),
+          let host = parts.host?.lowercased() else { return nil }
+    let path = Self.qqHosts.contains(host) ? host + parts.path : parts.path
+    return Self.byURL.object(forKey:(path + "@160") as NSString)
+  }
+
+  static func qqThumbnail(_ url:URL, size:Int) -> URL? {
+    guard size <= 160, url.host == "y.gtimg.cn", var parts = URLComponents(url:url,resolvingAgainstBaseURL:false),
+          parts.path.hasPrefix("/music/photo_new/T002R") else { return nil }
+    let original = parts.path
+    parts.path = original.replacingOccurrences(of:"T002R(300x300|500x500|800x800)M000",with:"T002R150x150M000",options:.regularExpression)
+    return parts.path == original ? nil : parts.url
+  }
+
+  static func image(_ base: URL, size: Int, cached: Bool = true, priority: Bool = false) async -> UIImage? {
     guard !Task.isCancelled, size > 0, var parts = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
     parts.scheme = "https"
-    parts.queryItems = [URLQueryItem(name: "param", value: "\(size)y\(size)")]
-    let key = (parts.path + "@\(size)") as NSString
+    let host = parts.host?.lowercased() ?? ""
+    let qq = qqHosts.contains(host)
+    guard parts.user == nil, parts.password == nil,
+          parts.port == nil || parts.port == 443 else { return nil }
+    if !qq { parts.queryItems = [URLQueryItem(name: "param", value: "\(size)y\(size)")] }
+    let cachePath = qq ? host + parts.path : parts.path
+    let key = (cachePath + "@\(size)") as NSString
     let file = coverFile(key as String)
     let generation = coverLock.withLock { coverGeneration }
     if cached {
       if let hit = byURL.object(forKey: key) { return hit }
       var files = [file]
-      if size < 600 { files.append(coverFile(parts.path + "@600")) }
+      if size < 600 { files.append(coverFile(cachePath + "@600")) }
       for source in files {
         guard !Task.isCancelled else { return nil }
         if let data = try? Data(contentsOf: source), let ready = decodeCover(data, size: size) {
@@ -338,15 +360,24 @@ final class OnlineCatalog: @unchecked Sendable {
       }
     }
     guard !Task.isCancelled else { return nil }
+    guard qq || host.hasSuffix(".music.126.net") else { return nil }
     var hosts = [parts.host ?? ""] + (1...6).map { "p\($0).music.126.net" }
     hosts = hosts.enumerated().filter { hosts.firstIndex(of: $0.element) == $0.offset }.map(\.element)
       .filter { $0.hasSuffix(".music.126.net") }
+    if qq { hosts = [host] }
     guard !hosts.isEmpty else { return nil }
     let path = parts
-    let found = await CoverNetwork.shared.data(key: key as String, hosts: hosts) { host in
-      var copy = path
-      copy.host = host
-      return copy.url
+    let network = qq ? CoverNetwork.qq : CoverNetwork.shared
+    var found: Data?
+    if let original = path.url, let small = qqThumbnail(original,size:size) {
+      found = await network.data(key:small.absoluteString,hosts:hosts) { _ in small }
+    }
+    if found == nil && !Task.isCancelled {
+      found = await network.data(key: key as String, hosts: hosts, priority:priority) { host in
+        var copy = path
+        copy.host = host
+        return copy.url
+      }
     }
     guard !Task.isCancelled, let found else { return nil }
     if cached, let hit = byURL.object(forKey: key) { return hit }
@@ -381,6 +412,8 @@ extension Song {
 /// Cover downloads, shared by the whole app.
 actor CoverNetwork {
   static let shared = CoverNetwork(fetch: { await OnlineCatalog.fetch($0) })
+  // A slow NetEase mirror must not block the currently playing QQ cover.
+  static let qq = CoverNetwork(limit:3,fetch:{ await OnlineCatalog.fetch($0) })
 
   /// Requests in flight at once, across all covers.
   let limit: Int
@@ -395,7 +428,7 @@ actor CoverNetwork {
   }
   private var inflight = [String: Request]()
   private var running = 0
-  private var waiting = [(id: UUID, continuation: CheckedContinuation<Bool, Never>)]()
+  private var waiting = [(id: UUID, priority: Bool, continuation: CheckedContinuation<Bool, Never>)]()
   /// The host that answered last; tried first next time.
   private(set) var preferred: String?
   /// Hosts that just failed, tried last for a while.
@@ -412,7 +445,7 @@ actor CoverNetwork {
   }
 
   /// One fetch per key, however many views ask for it at the same time.
-  func data(key: String, hosts: [String], url: @escaping @Sendable (String) -> URL?) async -> Data? {
+  func data(key: String, hosts: [String], priority:Bool = false, url: @escaping @Sendable (String) -> URL?) async -> Data? {
     guard !Task.isCancelled else { return nil }
     let reader = UUID()
     let task: Task<Data?, Never>
@@ -421,7 +454,7 @@ actor CoverNetwork {
       inflight[key]?.readers.insert(reader)
     } else {
       let order = Array(ordered(hosts).prefix(maxHosts))
-      task = Task { await self.hedged(order, url: url) }
+      task = Task { await self.hedged(order, priority:priority, url: url) }
       inflight[key] = Request(task: task, readers: [reader])
     }
     return await withTaskCancellationHandler {
@@ -450,7 +483,7 @@ actor CoverNetwork {
   private enum Outcome: Sendable { case done(String, Data?), timer }
 
   /// Asks one host; when it is slow (`hedgeDelay`) or fails, asks the next one too.
-  private func hedged(_ hosts: [String], url: @escaping @Sendable (String) -> URL?) async -> Data? {
+  private func hedged(_ hosts: [String], priority:Bool, url: @escaping @Sendable (String) -> URL?) async -> Data? {
     var rest = hosts[...]
     let delay = hedgeDelay
     return await withTaskGroup(of: Outcome.self) { group in
@@ -459,7 +492,7 @@ actor CoverNetwork {
         guard !Task.isCancelled, let host = rest.popFirst(), let target = url(host) else { return false }
         pending += 1
         group.addTask { [self] in
-          guard await self.acquire() else { return .done(host, nil) }
+          guard await self.acquire(priority:priority) else { return .done(host, nil) }
           defer { Task { await self.release() } }
           guard !Task.isCancelled else { return .done(host, nil) }
           await self.count()
@@ -504,7 +537,7 @@ actor CoverNetwork {
     peak = max(peak, running)
   }
 
-  private func acquire() async -> Bool {
+  private func acquire(priority:Bool) async -> Bool {
     guard !Task.isCancelled else { return false }
     if running < limit {
       running += 1
@@ -512,7 +545,7 @@ actor CoverNetwork {
     }
     let id = UUID()
     return await withTaskCancellationHandler {
-      await withCheckedContinuation { waiting.append((id, $0)) }
+      await withCheckedContinuation { waiting.append((id, priority, $0)) }
     } onCancel: {
       Task { await self.cancelWaiter(id) }
     }
@@ -528,7 +561,8 @@ actor CoverNetwork {
       running -= 1
     } else {
       // Hand the slot straight to the next waiter.
-      waiting.removeFirst().continuation.resume(returning: true)
+      let index = waiting.firstIndex(where: { $0.priority }) ?? 0
+      waiting.remove(at:index).continuation.resume(returning:true)
     }
   }
 }

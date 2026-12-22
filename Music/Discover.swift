@@ -55,6 +55,8 @@ struct Browse: View {
       ScrollView {
         VStack(alignment: .leading, spacing: Layout.sectionGap) {
           PageHeader(title: "新发现") { ProfileButton() }
+          QQRecommendations(section:.guess)
+          QQPlaylistPicks()
           if empty && (loading || !loaded) {
             CatalogLoading(title: "正在加载新发现")
           } else if empty {
@@ -360,6 +362,39 @@ struct PagedCatalog<Item: Identifiable & Sendable, Row: View>: View where Item.I
       }
     } else if pager.items.isEmpty {
       Text("暂无内容").foregroundStyle(.secondary)
+    }
+  }
+}
+
+struct QQCollectionStrip: View {
+  let title: String
+  let items: [QQPage.Item]
+  var body: some View {
+    VStack(alignment:.leading,spacing:12) {
+      Text(title).font(Layout.section).padding(.horizontal,20)
+      ScrollView(.horizontal,showsIndicators:false) {
+        LazyHStack(alignment:.top,spacing:14) {
+          ForEach(items) { item in QQItemLink(item:item,width:142) }
+        }.padding(.horizontal,20)
+      }
+    }
+  }
+}
+
+private struct QQPlaylistPicks: View {
+  @State private var items = [QQPage.Item]()
+  @State private var retry = 0
+  @State private var failed = false
+  var body: some View {
+    VStack(alignment:.leading) {
+      if !items.isEmpty { QQCollectionStrip(title:"精选歌单",items:items) }
+      else if failed {
+        Button("重新加载 精选歌单") { retry += 1 }.padding(.horizontal,20)
+      }
+    }.task(id:retry) {
+      failed = false
+      do { items = try await QQCatalog().recommendedLists() }
+      catch { if !Task.isCancelled { failed = true } }
     }
   }
 }

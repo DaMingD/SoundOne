@@ -54,7 +54,7 @@ struct MainView: View {
     @State private var previewCloud = UserDefaults.standard.bool(forKey: "previewCloud")
   #endif
   @State private var full = UserDefaults.standard.bool(forKey: "showPlayer")
-  @AppStorage("roamChannel") private var channel = 0
+  @AppStorage("roamChannel") private var channel = RadioSelection.automatic
   @State private var tab = UserDefaults.standard.integer(forKey: "previewTab")
   @AppStorage("theme") var theme = 0
   var body: some View {
@@ -62,7 +62,7 @@ struct MainView: View {
       Tab("主页", systemImage: "house.fill", value: 0) { NavigationStack { Home { channel = 3; tab = 2 } } }
       Tab("新发现", systemImage: "safari.fill", value: 1) { NavigationStack { Browse() } }
       Tab("漫游", systemImage: "dot.radiowaves.left.and.right", value: 2) {
-        RoamView(channel: $channel).toolbarColorScheme(.dark, for: .tabBar)
+        RoamView(preference: $channel).toolbarColorScheme(.dark, for: .tabBar)
       }
       Tab("资料库", systemImage: "music.note.square.stack.fill", value: 3) {
         NavigationStack { Library() }.id(DownloadCenter.shared.owner)

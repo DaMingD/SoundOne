@@ -22,6 +22,7 @@ struct TrackID: Hashable, Codable, Sendable {
 struct ArtistRef: Hashable, Codable, Sendable {
   let id: Int64?
   let name: String
+  var qqMID: String? = nil
 }
 
 struct MusicTrack: Identifiable, Hashable, Codable, Sendable {
@@ -51,6 +52,7 @@ struct MusicTrack: Identifiable, Hashable, Codable, Sendable {
   var genre: String? = nil
   var originCoverType: Int? = nil
   var originalSongID: Int64? = nil
+  var qqAlbumMID: String? = nil
   var qqMediaMID: String? = nil
   var qqSongID: Int? = nil
   var qqType: Int? = nil
@@ -92,6 +94,14 @@ extension MusicTrack {
     t.genre = genre ?? old.genre
     t.originCoverType = originCoverType ?? old.originCoverType
     t.originalSongID = originalSongID ?? old.originalSongID
+    t.qqAlbumMID = qqAlbumMID ?? old.qqAlbumMID
+    if id.platform == .qq, let prior = old.artists {
+      t.artists = t.artists?.map { artist in
+        guard artist.qqMID == nil else { return artist }
+        let matches = prior.filter { $0.name == artist.name }
+        return matches.count == 1 ? matches[0] : artist
+      }
+    }
     t.qqMediaMID = qqMediaMID ?? old.qqMediaMID
     t.qqSongID = qqSongID ?? old.qqSongID
     t.qqType = qqType ?? old.qqType

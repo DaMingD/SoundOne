@@ -37,6 +37,8 @@ struct NowPlaying: View {
       }
     }
   }
+  @State private var detailItem: QQPage.Item?
+  @State private var addingSong: Song?
   @State private var seeking: Double?
   var body: some View {
 
@@ -79,7 +81,11 @@ struct NowPlaying: View {
           }.lineLimit(1).contentTransition(.opacity)
             .animation(reduce ? nil : .smooth(duration: 0.28), value: player.current.id)
           Spacer()
+          let saving = player.current.remote.map { player.qqLibrary.pending.contains($0.id) } ?? false
           Button("喜欢", systemImage: player.favorite ? "heart.fill" : "heart") { player.like() }
+            .disabled(saving).opacity(saving ? 0.35 : 1)
+            .overlay { if saving { ProgressView().controlSize(.small) } }
+            .accessibilityValue(saving ? "正在同步" : player.favorite ? "已喜欢" : "未喜欢")
             .foregroundStyle(player.favorite ? Color.pink : .white).frame(width: 40, height: 40)
             .crystal()
             .symbolEffect(.bounce, value: player.favorite)
@@ -88,13 +94,18 @@ struct NowPlaying: View {
               Picker("播放模式", selection: Binding(get: { player.mode }, set: { player.setMode($0) })) {
                 ForEach(PlayMode.allCases, id: \.self) { Label($0.title, systemImage: $0.icon).tag($0) }
               }
-              Button("心动模式", systemImage: "heart.circle") {
+              Button(player.cloud.account == nil && player.musicAccounts?.verified[.qq] != nil ? "私人漫游" : "心动模式", systemImage: "heart.circle") {
                 NotificationCenter.default.post(name: .openHeartMode, object: nil)
                 dismiss()
               }
             }
             Button("下一首", systemImage: "forward.fill") { player.move(1) }
             Button("播放队列", systemImage: "list.bullet") { panel = 3 }
+            if (player.current.platform == .qq && player.musicAccounts?.qqSession != nil) ||
+                (player.current.platform == .cloud && player.cloud.account != nil) {
+              Button("添加到歌单",systemImage:"text.badge.plus") { addingSong = player.current }
+            }
+            QQTrackLinks(track:player.current.remote) { detailItem = $0 }
             Button("评论", systemImage: "bubble.left") { panel = 2 }
             Section("歌词") {
               if let line = player.currentLyricLine {
@@ -200,6 +211,10 @@ struct NowPlaying: View {
     .animation(reduce ? nil : .smooth(duration: 0.36), value: panel)
     .onChange(of: player.current.id) { seeking = nil }
     .interactiveDismissDisabled()
+    .sheet(item:$addingSong) { song in NavigationStack { AddToPlaylist(songs:[song]) } }
+    .sheet(item:$detailItem) { item in
+      NavigationStack { QQDestination(item:item) }.presentationDragIndicator(.visible)
+    }
     .sheet(isPresented: $lyricSettings) {
       NavigationStack { LyricSettingsView(rich: player.richLyrics) }.presentationDetents([.medium, .large])
     }

@@ -860,6 +860,23 @@ extension RoundTests {
   private var hosts: [String] { ["p1.music.126.net", "p2.music.126.net", "p3.music.126.net", "p4.music.126.net"] }
   private func url(_ host: String) -> URL? { URL(string: "https://\(host)/a.jpg") }
 
+  func testLargePlaybackCoverPrecedesWaitingThumbnails() async {
+    let probe = Probe()
+    let net = CoverNetwork(limit:1,fetch:cover(probe,delay:.milliseconds(300)))
+    let url: @Sendable (String) -> URL? = { URL(string:"https://" + $0 + "/art.jpg") }
+    async let first = net.data(key:"first",hosts:["first.test"],url:url)
+    for _ in 0..<100 {
+      if await net.started > 0 { break }
+      try? await Task.sleep(for:.milliseconds(5))
+    }
+    async let thumb = net.data(key:"thumb",hosts:["thumb.test"],url:url)
+    try? await Task.sleep(for:.milliseconds(30))
+    async let large = net.data(key:"large",hosts:["large.test"],priority:true,url:url)
+    _ = await (first,thumb,large)
+    let calls = await probe.calls
+    XCTAssertEqual(calls,["first.test","large.test","thumb.test"])
+  }
+
   /// Ten views asking for the same cover at once cause one request.
   func testCoverRequestsAreMerged() async {
     let probe = Probe()

@@ -367,7 +367,7 @@ struct AllLibrarySongs: View {
   }
   private var songs: [Song] {
     let more = sources.flatMap { shelf.indexed[$0.id] ?? [] }
-    let songs = LibrarySongs.match(player.likedSongs + downloads + more, query: query)
+    let songs = LibrarySongs.match(player.likedSongs + downloads + more + player.qqLibrary.indexSongs, query: query)
     switch sort {
     case 1: return songs.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     case 2: return songs.sorted { $0.artist.localizedStandardCompare($1.artist) == .orderedAscending }
@@ -390,6 +390,34 @@ struct AllLibrarySongs: View {
             Button("接下来播放", systemImage: "text.insert") { player.playNext(result) }.disabled(result.isEmpty)
             Button("加入队列", systemImage: "text.badge.plus") { player.enqueue(result) }.disabled(result.isEmpty)
           } label: { Label("排序与播放", systemImage: "arrow.up.arrow.down") }
+        }
+        let state = player.qqLibrary
+        let qqSources = state.indexSources
+        if !qqSources.isEmpty {
+          let missing = qqSources.filter { state.indexed[$0.id] == nil || state.errors.contains($0.id) }
+          HStack {
+            Text("已汇总 \(qqSources.count - missing.count)/\(qqSources.count) 个歌单和专辑")
+              .font(.footnote).foregroundStyle(.secondary)
+            Spacer()
+            if running && sources.isEmpty { Button("停止") { work?.cancel() } }
+            else {
+              Button(missing.isEmpty ? "更新" : "汇总") {
+                running = true
+                work = Task {
+                  defer { running = false; work = nil }
+                  for item in missing.isEmpty ? qqSources : missing {
+                    guard !Task.isCancelled, state === player.qqLibrary else { return }
+                    progress = item.name
+                    await state.sync(item.id,catalog:player.qqCatalog,force:true)
+                    if state.errors.contains(item.id) { break }
+                  }
+                }
+              }.disabled(running)
+            }
+          }.buttonStyle(.bordered)
+          if qqSources.contains(where:{ state.errors.contains($0.id) }) {
+            Text("部分 QQ 音乐曲目未能更新，可重新汇总。").font(.footnote).foregroundStyle(.secondary)
+          }
         }
         if !sources.isEmpty {
           let count = sources.filter { shelf.indexed[$0.id] != nil && !retry.contains($0.id) }.count

@@ -5,10 +5,23 @@ extension Notification.Name {
   static let openHeartMode = Notification.Name("openHeartMode")
 }
 
+enum PlaylistTargets {
+  static func available(_ songs:[Song], cloud:Bool, qq:Bool) -> Set<MusicPlatform> {
+    var targets = Set<MusicPlatform>()
+    if cloud && songs.contains(where:{ $0.platform == .cloud }) { targets.insert(.cloud) }
+    if qq && songs.contains(where:{ $0.platform == .qq }) { targets.insert(.qq) }
+    return targets
+  }
+}
+
 /// The one queue view, used by the full-screen player and 个人中心: source, total length,
 /// played and upcoming sections, swipe to remove, multi-select, clear, save as playlist,
 /// reorder and jump back to the playing song.
 struct QueueList: View {
+  private func canSave(_ songs:[Song]) -> Bool {
+    !PlaylistTargets.available(songs,cloud:cloud.account != nil,qq:player.musicAccounts?.qqSession != nil).isEmpty
+  }
+
   var dark = false
   @Environment(Player.self) private var player
   @Environment(CloudConnection.self) private var cloud
@@ -45,7 +58,7 @@ struct QueueList: View {
           if dark || player.roaming {
             Text(player.roaming ? "漫游队列" : "播放队列").font(.title2.bold())
           }
-          Text(([player.queueSource, "\(player.queue.count) 首", total > 0 ? CloudPlaylist.length(total) : nil, player.mode.title]
+          Text(([player.usesQQRadio ? "私人漫游" : player.queueSource, "\(player.queue.count) 首", total > 0 ? CloudPlaylist.length(total) : nil, player.mode.title]
             .compactMap { $0 }).joined(separator: " · "))
             .font(.caption).foregroundStyle(.secondary).lineLimit(dark ? 1 : 2)
         }
@@ -145,6 +158,7 @@ struct QueueList: View {
       if player.queue.isEmpty { editing = false; closeSearch() }
     }
     .onChange(of: query) { if editing { picked = [] } }
+    .onChange(of:ObjectIdentifier(player.qqLibrary)) { saving = nil; finishEditing() }
     .onChange(of: cloud.account?.userID) { saving = nil; finishEditing() }
     .sheet(item: $saving) { selection in
       NavigationStack { AddToPlaylist(songs: selection.songs) }
@@ -169,8 +183,9 @@ struct QueueList: View {
       Picker("播放模式", selection: Binding(get: { player.mode }, set: { player.setMode($0) })) {
         ForEach(PlayMode.allCases, id: \.self) { Label($0.title, systemImage: $0.icon).tag($0) }
       }
-      if cloud.account != nil {
-        Button("保存全部为歌单", systemImage: "text.badge.plus") { saving = PlaylistSelection(songs: player.queue) }
+      if canSave(player.queue) {
+        let mixed = Set(player.queue.map(\.platform)).count > 1
+        Button(mixed ? "按平台保存到歌单" : "保存全部为歌单", systemImage: "text.badge.plus") { saving = PlaylistSelection(songs: player.queue) }
       }
       Button("清空队列", systemImage: "trash", role: .destructive) { confirmClear = true }
         .accessibilityIdentifier("clearQueue")
@@ -209,7 +224,7 @@ struct QueueList: View {
             finishEditing()
           }.disabled(movable.isEmpty).accessibilityIdentifier("queueMoveToEnd")
         }
-        if cloud.account != nil {
+        if canSave(selected) {
           Button("添加到歌单", systemImage: "text.badge.plus") {
             saving = PlaylistSelection(songs: selected)
           }

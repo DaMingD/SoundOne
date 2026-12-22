@@ -1,8 +1,42 @@
 import Foundation
 
+/// Only public track metadata is shared. Playback URLs remain scoped to the account.
+actor QQTrackDetails {
+  static let shared = QQTrackDetails()
+  private var pending = [TrackID:Task<MusicTrack,Error>]()
+  private var recent = [TrackID:(ContinuousClock.Instant,MusicTrack)]()
+
+  func value(_ id:TrackID, fetch:@escaping @Sendable () async throws -> MusicTrack) async throws -> MusicTrack {
+    try Task.checkCancellation()
+    if let (until,hit) = recent[id], until > .now { return hit }
+    if let existing = pending[id] {
+      let track = try await existing.value
+      try Task.checkCancellation()
+      return track
+    }
+    let task = Task {
+      let result = try await fetch()
+      guard result.id == id else { throw QQCatalog.Failure.malformed }
+      return result
+    }
+    pending[id] = task
+    defer { pending[id] = nil }
+    let track = try await task.value
+    if recent.count >= 80, let oldest = recent.min(by:{ $0.value.0 < $1.value.0 }) {
+      recent[oldest.key] = nil
+    }
+    recent[id] = (.now.advanced(by:.seconds(90)),track)
+    try Task.checkCancellation()
+    return track
+  }
+}
+
 /// Public metadata and account-authorized playback use separate requests.
 struct QQCatalog {
   var login: (@MainActor () -> QQSession?)? = nil
+  #if DEBUG
+  var testTransport: (@MainActor (URLRequest) async throws -> (Data,URLResponse))? = nil
+  #endif
   enum Failure: Error, Equatable {
     case http(Int), rejected(Int), malformed
   }
@@ -74,6 +108,10 @@ struct QQCatalog {
 
   private func request(_ id: TrackID, module: String, method: String, parameters: [String: Any]) async throws -> Data {
     guard id.platform == .qq, Self.valid(id.rawID) else { throw ServiceError.wrongSource }
+    return try await publicRequest(module:module,method:method,parameters:parameters)
+  }
+
+  private func publicRequest(module:String,method:String,parameters:[String:Any]) async throws -> Data {
     let payload: [String: Any] = [
       "comm": ["ct": 24, "cv": 0],
       "req": ["module": module, "method": method, "param": parameters]
@@ -109,9 +147,11 @@ struct QQCatalog {
   }
 
   func detail(_ id: TrackID) async throws -> MusicTrack {
-    let data = try await request(id, module: "music.pf_song_detail_svr", method: "get_song_detail_yqq",
-                                 parameters: ["song_mid": id.rawID])
-    return try Self.parseDetail(data, for: id)
+    try await QQTrackDetails.shared.value(id) {
+      let data = try await QQCatalog().request(id, module:"music.pf_song_detail_svr",method:"get_song_detail_yqq",
+                                               parameters:["song_mid":id.rawID])
+      return try Self.parseDetail(data,for:id)
+    }
   }
 
   static func parseDetail(_ data: Data, for id: TrackID) throws -> MusicTrack {
@@ -126,7 +166,12 @@ struct QQCatalog {
     guard let mid = row["mid"] as? String, valid(mid),
           let title = row["title"] as? String, !title.isEmpty,
           let singers = row["singer"] as? [[String: Any]] else { return nil }
-    let names = singers.compactMap { $0["name"] as? String }.filter { !$0.isEmpty }
+    let people = singers.compactMap { row -> ArtistRef? in
+      guard let name = row["name"] as? String, !name.isEmpty else { return nil }
+      let mid = row["mid"] as? String
+      return ArtistRef(id:nil,name:name,qqMID:mid.flatMap { valid($0) ? $0 : nil })
+    }
+    let names = people.map(\.name)
     guard !names.isEmpty else { return nil }
     let album = row["album"] as? [String: Any]
     let cover = (album?["mid"] as? String).flatMap { mid -> URL? in
@@ -143,8 +188,10 @@ struct QQCatalog {
     return MusicTrack(id: id, title: title, artist: names.joined(separator: " / "),
                       album: album?["name"] as? String, artwork: cover,
                       durationMS: (1...Int.max / 1000).contains(seconds) ? seconds * 1000 : nil, isrc: nil,
-                      artists: names.map { ArtistRef(id: nil, name: $0) }, maxLevel: maxLevel,
-                      qqMediaMID: file?["media_mid"] as? String, qqSongID: row["id"] as? Int, qqType: row["type"] as? Int,
+                      artists:people, trackNumber:(row["index_album"] as? Int).flatMap { $0 > 0 ? $0 : nil },
+                      disc:(row["index_cd"] as? Int).flatMap { (0..<1000).contains($0) ? String($0+1) : nil },
+                      maxLevel: maxLevel, qqAlbumMID:(album?["mid"] as? String).flatMap { valid($0) ? $0 : nil },
+                      qqMediaMID: (file?["media_mid"] as? String).flatMap { valid($0) ? $0 : nil }, qqSongID: row["id"] as? Int, qqType: row["type"] as? Int,
                       qqSizes: sizes.isEmpty ? nil : sizes)
   }
 }
@@ -166,7 +213,7 @@ extension QQCatalog {
                               account: QQSession) async throws -> [String: Any] {
     let comm = ["ct":"24", "cv":"4747474", "platform":"yqq.json", "format":"json",
                 "uin":account.user, "authst":account.key, "tmeAppID":"qqmusic",
-                "tmeLoginType":account.method == .qq ? "2" : "1"]
+                "tmeLoginType":account.phoneLoginType.map(String.init) ?? (account.method == .qq ? "2" : "1")]
     let req: [String: Any] = ["module":module, "method":method, "param":params]
     var request = URLRequest(url: URL(string:"https://u.y.qq.com/cgi-bin/musicu.fcg")!)
     request.httpMethod = "POST"
@@ -174,7 +221,13 @@ extension QQCatalog {
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.setValue(account.cookie, forHTTPHeaderField: "Cookie")
     request.httpBody = try JSONSerialization.data(withJSONObject: ["comm":comm, "req":req])
-    let (data, response) = try await Self.session.data(for: request)
+    #if DEBUG
+    let (data,response): (Data,URLResponse)
+    if let testTransport { (data,response) = try await testTransport(request) }
+    else { (data,response) = try await Self.session.data(for:request) }
+    #else
+    let (data,response) = try await Self.session.data(for:request)
+    #endif
     try Task.checkCancellation()
     guard let current = login?(), current.user == account.user, current.key == account.key else {
       throw CancellationError()
@@ -184,17 +237,32 @@ extension QQCatalog {
     return try Self.responseBody(data)
   }
 
-  @MainActor func searchPage(_ text: String, offset: Int) async throws -> CloudService.SearchPage {
+  @MainActor func searchPage(_ text: String, offset: Int, category: String = "歌曲") async throws -> CloudService.SearchPage {
     let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !term.isEmpty else { return .init(more: false) }
+    let kind = ["艺人":1,"专辑":2,"歌单":3][category] ?? 0
     if let account = login?() {
       let result = try await rpc("music.search.SearchCgiService", "DoSearchForQQMusicMobile",
-        ["query":term, "num_per_page":20, "page_num":offset / 20 + 1, "search_type":0,
+        ["query":term, "num_per_page":20, "page_num":offset / 20 + 1, "search_type":kind,
          "searchid":String(UInt64.random(in: 100000000000000000...999999999999999999)),
          "grp":1, "highlight":0, "selectors":[String:String](), "vec_selectors":[String]()], account: account)
+      if kind != 0 { return try Self.collectionResults(result,kind:kind,offset:offset) }
       let page = try Self.parsePage(result, offset: offset)
       if offset > 0 || !page.songs.isEmpty { return page }
     }
+    if kind == 1 || kind == 2 {
+      let data = try await fetch(URL(string:"https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg")!,
+                                 [.init(name:"key",value:term),.init(name:"format",value:"json")])
+      let root = try Self.checked(data)
+      guard let body = root["data"] as? [String:Any],
+            let result = body[kind == 1 ? "singer" : "album"] as? [String:Any],
+            let rows = result["itemlist"] as? [[String:Any]] else { throw Failure.malformed }
+      let key = kind == 1 ? "singer" : "item_album"
+      var page = try Self.collectionResults(["body":[key:rows]],kind:kind,offset:0)
+      page.more = false
+      return page
+    }
+    guard kind == 0 else { throw PlaybackFailure.loginRequired }
     let hits = try await suggestions(term)
     let tracks = await withTaskGroup(of: (Int,MusicTrack).self) { group in
       for (index, hit) in hits.prefix(5).enumerated() {
@@ -239,7 +307,10 @@ extension QQCatalog {
     guard let account = login(), account.valid else { throw PlaybackFailure.loginRequired }
     let cache = OnlineCatalog.shared
     var song = cache.slot(of: id).flatMap { cache.track($0) }
-    if song?.qqMediaMID == nil { song = try await detail(id) }
+    if song?.qqMediaMID.map(Self.valid) != true {
+      song = try await detail(id)
+      if let song { _ = cache.song(for:song) }
+    }
     let media = song?.qqMediaMID
     try Task.checkCancellation()
     guard login()?.key == account.key else { throw CancellationError() }
@@ -313,5 +384,74 @@ extension QQCatalog {
       }
     }
     throw PlaybackFailure.restricted
+  }
+}
+
+extension QQCatalog {
+  func comments(_ id: TrackID, songID: Int, hot: Bool, page: Int, cursor: String?) async throws -> QQCommentPage {
+    guard id.platform == .qq, Self.valid(id.rawID) else { throw ServiceError.wrongSource }
+    return try await comments(.song(songID),hot:hot,page:page,cursor:cursor)
+  }
+
+  func comments(_ target: QQDiscussion, hot: Bool, page: Int, cursor: String?) async throws -> QQCommentPage {
+    guard target.id > 0 else { throw Failure.malformed }
+    var params: [String:Any] = ["BizType":target.type,"BizId":String(target.id),"PageNum":page,"PageSize":20,
+                              "LastCommentSeqNo":cursor ?? "", "PicEnable":1]
+    if hot { params["HotType"] = 1 }
+    let data = try await publicRequest(module:"music.globalComment.CommentRead",
+                                 method:hot ? "GetHotCommentList" : "GetNewCommentList",parameters:params)
+    return try QQCommentPage(Self.responseBody(data))
+  }
+}
+
+extension QQCatalog {
+  static func collectionResults(_ result:[String:Any],kind:Int,offset:Int) throws -> CloudService.SearchPage {
+    guard let key = [1:"singer",2:"item_album",3:"item_songlist"][kind],
+          let body = result["body"] as? [String:Any] else { throw Failure.malformed }
+    let meta = result["meta"] as? [String:Any]
+    if let ret = meta?["ret"] as? Int, ret != 0 { throw Failure.rejected(ret) }
+    let rows = body[key] as? [[String:Any]] ?? []
+    let total = meta?["sum"] as? Int
+    if rows.isEmpty && (total ?? 0) > offset { throw Failure.malformed }
+    var items = [QQPage.Item]()
+    var seen = Set<QQSection>()
+    for row in rows {
+      func text(_ keys:String...) -> String? {
+        keys.compactMap { row[$0] as? String }.first { !$0.isEmpty }
+      }
+      guard let name = text("name","title","singerName","albumName","dissname") else { continue }
+      let item: QQPage.Item
+      if kind == 3 {
+        guard let tid = (row["tid"] ?? row["id"] ?? row["dissid"]) as? Int ?? Int(text("tid","id","dissid") ?? ""),tid > 0 else { continue }
+        let cover = row["cover"] as? [String:Any]
+        let url = text("picurl","cover","logo","picUrl") ?? cover?["medium_url"] as? String ?? cover?["small_url"] as? String
+        item = .init(id:.playlist(tid),name:name,cover:url.flatMap { URL(string:$0) })
+      } else {
+        guard let mid = text("mid","albumMid","albumMID","singerMid","singerMID"),valid(mid) else { continue }
+        let prefix = kind == 1 ? "T001" : "T002"
+        item = .init(id:kind == 1 ? .singer(mid) : .album(mid),name:name,
+          cover:URL(string:"https://y.gtimg.cn/music/photo_new/\(prefix)R300x300M000\(mid).jpg"))
+      }
+      if seen.insert(item.id).inserted { items.append(item) }
+    }
+    if !rows.isEmpty && items.isEmpty { throw Failure.malformed }
+    return .init(qqItems:items,total:total,cursor:offset+20,
+                 more:!rows.isEmpty && meta?["nextpage"] as? Int != -1 && (total.map { $0 > offset+20 } ?? (rows.count == 20)))
+  }
+
+  func recommendedLists() async throws -> [QQPage.Item] {
+    let data = try await publicRequest(module:"music.playlist.PlaylistSquare",method:"GetRecommendFeed",
+                                       parameters:["From":0,"Size":10])
+    let body = try Self.responseBody(data)
+    guard let rows = body["List"] as? [[String:Any]] else { throw Failure.malformed }
+    let basics = rows.compactMap { ($0["Playlist"] as? [String:Any])?["basic"] as? [String:Any] }
+    return try Self.collectionResults(["body":["item_songlist":basics]],kind:3,offset:0).qqItems
+  }
+}
+
+extension QQCatalog {
+  func publicDetail(_ module: String, _ method: String, _ parameters: [String:Any]) async throws -> [String:Any] {
+    let data = try await publicRequest(module:module,method:method,parameters:parameters)
+    return try Self.responseBody(data)
   }
 }

@@ -211,9 +211,14 @@ extension EnvironmentValues {
 
   private(set) var qqLibrary = QQLibraryState()
 
+  var usesQQRadio: Bool {
+    roaming && (queueSource == "QQ 音乐漫游" || queueSource == "双平台漫游")
+  }
+
   func sessionChanged(for platform: MusicPlatform) {
     resolver.sessionChanged(for: platform)
     guard platform == .qq else { return }
+    if usesQQRadio { restoreQueue(resume:false) }
     let qqUser = musicAccounts?.qqSession?.user
     if current.platform == .qq { lyricTask?.cancel() }
     for slot in richOrder where OnlineCatalog.shared.track(slot)?.id.platform == .qq {
@@ -226,7 +231,7 @@ extension EnvironmentValues {
       let state = qqLibrary
       Task {
         guard state === qqLibrary else { return }
-        _ = try? await state.load(.liked, offset:0, catalog:qqCatalog)
+        await state.sync(.liked,catalog:qqCatalog)
         if state === qqLibrary && current.platform == .qq { remote.refresh(self) }
       }
     }
@@ -301,7 +306,7 @@ extension EnvironmentValues {
   }
   /// Search hits can arrive without a cover. Fetch details once so artwork follows.
   private func fillDetails(_ song: Song) {
-    guard let track = song.remote, track.artwork == nil || (track.id.platform == .cloud && track.albumID == nil) else { return }
+    guard let track = song.remote, track.artwork == nil || (track.id.platform == .cloud && track.albumID == nil) || (track.id.platform == .qq && track.qqAlbumMID == nil) else { return }
     let service = trackServices
     let token = ownerRevision
     Task {
@@ -656,6 +661,8 @@ extension EnvironmentValues {
       if let undo = self.queueUndo { keep.formUnion(undo.snapshot.ids) }
       keep.formUnion(self.cloud.liked.map(\.id))
       keep.formUnion(self.cloud.daily.map(\.id))
+      keep.formUnion(self.qqLibrary.favorites.map(\.id))
+      keep.formUnion(self.qqLibrary.dailySongs.map(\.id))
       for r in DownloadCenter.currentRecords {
         if let slot = OnlineCatalog.shared.slot(of: r.track.id) { keep.insert(slot) }
       }
@@ -877,7 +884,7 @@ extension EnvironmentValues {
     topUpRoaming()
   }
 
-  func restoreQueue() {
+  func restoreQueue(resume:Bool = true) {
     guard let saved = previous else { return }
     previous = nil
     roamHeard = []
@@ -891,7 +898,7 @@ extension EnvironmentValues {
     originalOrder = saved.original
     queueSource = saved.source
     seek(saved.time)
-    if saved.playing { toggle() }
+    if resume && saved.playing { toggle() }
   }
 
   private func stopAll() {
@@ -1866,6 +1873,8 @@ extension EnvironmentValues {
         do {
           try await qqCatalog.setFavorite(track, liked:desired)
           guard state === qqLibrary else { return }
+          state.favorites.removeAll { $0.id == song.id }
+          if desired { state.favorites.insert(song, at:0) }
           if desired { state.liked.insert(track.id) } else { state.liked.remove(track.id) }
           state.revision += 1
           if desired { DownloadCenter.qq.likedSong(song) }
@@ -1900,8 +1909,18 @@ extension EnvironmentValues {
       problem = cloud.problem
     }
   }
-  /// Songs liked on NetEase when signed in; otherwise songs liked on this device.
   var likedSongs: [Song] {
+    Self.interleave(cloudLikedSongs,qqLibrary.favorites)
+  }
+
+  static func interleave(_ first:[Song],_ second:[Song]) -> [Song] {
+    guard !second.isEmpty else { return first }
+    return (0..<max(first.count,second.count)).flatMap { i in
+      [i < first.count ? first[i] : nil, i < second.count ? second[i] : nil].compactMap { $0 }
+    }
+  }
+
+  var cloudLikedSongs: [Song] {
     if cloud.likedLoaded { return cloud.liked }
     return favorites.compactMap { Song.find($0) }.filter(\.isOnline)
   }

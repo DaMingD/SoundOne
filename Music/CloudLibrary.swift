@@ -91,6 +91,7 @@ struct CloudLibrary: View {
                   }
                 }
               }
+              Button("切换网易云账号") { signIn = true }
               Button("断开", role: .destructive) { disconnect = true }
             } else {
               // Never disabled: restoring or syncing in the background must not block sign-in.

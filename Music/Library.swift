@@ -70,11 +70,14 @@ enum LibraryRow: String, CaseIterable, Identifiable {
 struct Library: View {
   @Environment(Player.self) var player
   @Environment(CloudConnection.self) private var cloud
+  @Environment(MusicAccounts.self) private var accounts
+  private var qq: Bool { accounts.verified[.qq] != nil }
   @State private var shelf = LibraryShelf(owner: DownloadCenter.shared.owner)
   @State private var downloads = [Song]()
   @State private var layout = LibraryLayout()
   @State private var editing = false
   @State private var creating = false
+  @State private var creatingQQ = false
   @State private var query = ""
   @AppStorage("librarySort") private var sort = 0
   @FocusState private var searching: Bool
@@ -82,7 +85,7 @@ struct Library: View {
   var body: some View {
     let collections = cloud.collections
     let items = LibraryShelf.merged([
-      player.likedSongs.map(ShelfItem.song), collections.albums.map(ShelfItem.album),
+      player.cloudLikedSongs.map(ShelfItem.song), collections.albums.map(ShelfItem.album),
       cloud.savedLists.map(ShelfItem.list), collections.artists.map(ShelfItem.artist),
       cloud.ownLists.map(ShelfItem.list), downloads.map(ShelfItem.song)
     ])
@@ -107,26 +110,28 @@ struct Library: View {
             LibrarySearchResults(query: query, width: (w - 52) / 2, shelf: shelf, indexed: items.flatMap { shelf.indexed[$0.id] ?? [] }).id(DownloadCenter.shared.owner)
           } else {
             ShelfSection(shelf: shelf, items: items, pinned: true, width: w * 0.28)
-            NavigationLink { QQLibrary() } label: {
-              HStack {
-                Label("QQ 音乐资料库", systemImage:"music.note.house")
-                Spacer()
-                Image(systemName:"chevron.right").foregroundStyle(.secondary)
-              }.frame(minHeight:44).padding(.horizontal,20).contentShape(Rectangle())
-            }.accessibilityIdentifier("qqLibrary")
             rows
+            if qq && !player.qqLibrary.errors.isDisjoint(with:[.liked,.created,.saved,.albums,.singers]) {
+              RetryBanner(message:"部分 QQ 音乐收藏同步失败") {
+                await player.qqLibrary.refresh(player.qqCatalog)
+              }.padding(.horizontal,20)
+            }
             ShelfSection(shelf: shelf, items: items, pinned: false, width: w * 0.3)
-            if let account = cloud.account {
+            if qq || cloud.account != nil {
               listSection("创建的歌单", sorted(cloud.ownLists), width: (w - 52) / 2, empty: "还没有创建歌单", add: true)
               listSection("收藏的歌单", sorted(cloud.savedLists), width: (w - 52) / 2, empty: "还没有收藏歌单", add: false)
-              syncStatus(account)
+              if let account = cloud.account { syncStatus(account) }
             } else {
-              CloudSignInPrompt(message: "登录后，这里会显示你在网易云音乐喜欢的歌曲、收藏的专辑和艺人、创建和收藏的歌单。")
+              MusicSignInPrompt(message: "同步喜欢的歌曲、专辑、艺人和歌单。")
             }
           }
         }.padding(.top, 14).padding(.bottom, 28)
+      }.task(id:ObjectIdentifier(player.qqLibrary)) {
+        if qq { await player.qqLibrary.refresh(player.qqCatalog) }
       }.refreshable {
+        async let sync: Void = player.qqLibrary.refresh(player.qqCatalog,force:true)
         await cloud.refresh()
+        await sync
         guard !Task.isCancelled, cloud.account != nil, shelf.owner == DownloadCenter.shared.owner else { return }
         async let albums: Void = collections.load(.album, from: cloud.service, force: true)
         async let artists: Void = collections.load(.artist, from: cloud.service, force: true)
@@ -144,6 +149,9 @@ struct Library: View {
         else { shelf.restoreIndex() }
       }
       .sheet(isPresented: $editing) { LibraryEditor(layout: layout).presentationDetents([.medium, .large]) }
+      .onChange(of:ObjectIdentifier(player.qqLibrary)) { creatingQQ = false; query = "" }
+      .onChange(of:cloud.account?.userID) { creating = false; query = "" }
+      .sheet(isPresented:$creatingQQ) { NavigationStack { QQPlaylistEditor() } }
       .sheet(isPresented: $creating) { NavigationStack { CreatePlaylist() }.presentationDetents([.medium]) }
       .task(id: cloud.account?.userID) {
         guard cloud.account != nil else { return }
@@ -155,7 +163,7 @@ struct Library: View {
 
   private var rows: some View {
     VStack(spacing: 0) {
-      ForEach(layout.rows.filter { !$0.needsAccount || cloud.account != nil }) { row in
+      ForEach(layout.rows.filter { !$0.needsAccount || cloud.account != nil || (qq && ($0 == .artists || $0 == .albums)) }) { row in
         NavigationLink {
           destination(row)
         } label: {
@@ -176,8 +184,8 @@ struct Library: View {
   private func badge(_ row: LibraryRow) -> Int {
     switch row {
     case .liked: player.likedSongs.count
-    case .albums: cloud.collections.albums.count
-    case .artists: cloud.collections.artists.count
+    case .albums: cloud.collections.albums.count + (player.qqLibrary.collections[.albums]?.count ?? 0)
+    case .artists: cloud.collections.artists.count + (player.qqLibrary.collections[.singers]?.count ?? 0)
     case .downloads: DownloadCenter.currentRecords.count
     case .recent: player.activity.recentIDs.count
     case .queue: player.queue.count
@@ -216,9 +224,16 @@ struct Library: View {
         Text(title).font(Layout.section)
         Spacer()
         if !add && !lists.isEmpty { ManageShelf(shelf: shelf, kind: .playlist) }
-        if add {
+        if add && qq {
+          Menu("新建歌单",systemImage:"plus") {
+            if cloud.account != nil { Button("网易云音乐") { creating = true } }
+            Button("QQ 音乐") { creatingQQ = true }
+          }.labelStyle(.iconOnly).foregroundStyle(.pink).accessibilityIdentifier("createPlaylist")
+        } else if add && cloud.account != nil {
           Button { creating = true } label: { Image(systemName: "plus").font(.title3.weight(.semibold)) }
             .foregroundStyle(.pink).accessibilityLabel("新建歌单").accessibilityIdentifier("createPlaylist")
+        }
+        if add && cloud.account != nil {
           Menu {
             Picker("排序", selection: $sort) {
               Text("默认顺序").tag(0)
@@ -228,9 +243,11 @@ struct Library: View {
           } label: { Image(systemName: "arrow.up.arrow.down").font(.subheadline) }.foregroundStyle(.secondary)
         }
       }
-      if lists.isEmpty {
+      let extra = player.qqLibrary.collections[add ? .created : .saved] ?? []
+      if lists.isEmpty && extra.isEmpty {
         Group {
-          if cloud.pending.contains(.lists) {
+          if player.qqLibrary.loading.contains(add ? .created : .saved) { ProgressView("正在同步 QQ 音乐歌单") }
+          else if cloud.pending.contains(.lists) {
             ProgressView("正在同步网易云歌单")
           } else if cloud.failures.contains(.lists) {
             Button("歌单同步失败，轻点重试") { Task { await cloud.refresh() } }.foregroundStyle(.pink)
@@ -243,6 +260,7 @@ struct Library: View {
         columns: [GridItem(.flexible(), alignment: .top), GridItem(.flexible(), alignment: .top)],
         spacing: 18
       ) {
+        ForEach(extra) { item in QQItemLink(item:item,width:width) }
         ForEach(lists) { list in
           CloudListTile(list: list, width: width, personal: true)
             .contextMenu { PinAction(shelf: shelf, item: .list(list)); ListMenu(list: list, own: add) }
@@ -324,6 +342,11 @@ private struct LibraryEditor: View {
 }
 
 enum LibrarySongs {
+  @MainActor static func favorites(_ cloud:[Song], _ qq:[Song], source:MusicPlatform?, query:String) -> [Song] {
+    let songs = source == .qq ? qq : source == .cloud ? cloud : Player.interleave(cloud,qq)
+    return match(songs,query:query)
+  }
+
   static func match(_ songs: [Song], query: String) -> [Song] {
     let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
     var seen = Set<Int>()
@@ -344,12 +367,15 @@ private struct LibrarySearchResults: View {
   @Environment(CloudConnection.self) private var cloud
   var body: some View {
     let key = query.trimmingCharacters(in: .whitespaces)
-    let songs = LibrarySongs.match(player.likedSongs + player.activity.recent + downloaded + indexed, query: key)
+    let songs = LibrarySongs.match(player.likedSongs + player.activity.recent + downloaded + indexed + player.qqLibrary.indexSongs, query: key)
     let lists = cloud.lists.filter { $0.name.localizedCaseInsensitiveContains(key) }
     let albums = cloud.collections.albums.filter { $0.name.localizedCaseInsensitiveContains(key) || $0.by.localizedCaseInsensitiveContains(key) }
     let artists = cloud.collections.artists.filter { $0.name.localizedCaseInsensitiveContains(key) }
     VStack(alignment: .leading, spacing: 20) {
-      if songs.isEmpty && lists.isEmpty && albums.isEmpty && artists.isEmpty {
+      let other = [QQSection.created,.saved,.albums,.singers].flatMap { player.qqLibrary.collections[$0] ?? [] }
+        .filter { $0.name.localizedStandardContains(key) }
+      ForEach(other) { item in QQItemLink(item:item).padding(.horizontal,20) }
+      if songs.isEmpty && lists.isEmpty && albums.isEmpty && artists.isEmpty && other.isEmpty {
         ContentUnavailableView.search(text: key)
       }
       if !songs.isEmpty {
@@ -404,36 +430,62 @@ struct ArtistRow: View {
 }
 
 struct SavedAlbumsView: View {
+  @Environment(Player.self) private var player
   let shelf: LibraryShelf
   @Environment(CloudConnection.self) private var cloud
   var body: some View {
     let c = cloud.collections
     ScrollView {
-      if c.albums.isEmpty {
-        state(c, .album, empty: "还没有收藏专辑", icon: "square.stack")
+      if c.albums.isEmpty && (player.qqLibrary.collections[.albums] ?? []).isEmpty {
+        if player.qqLibrary.loading.contains(.albums) { ProgressView() }
+        else if player.qqLibrary.errors.contains(.albums) {
+          Button("重新加载 QQ 音乐收藏") { Task { await player.qqLibrary.sync(.albums,catalog:player.qqCatalog,force:true) } }
+        } else if cloud.account != nil { state(c, .album, empty:"还没有收藏专辑",icon:"square.stack") }
+        else { ContentUnavailableView("还没有收藏专辑",systemImage:"square.stack") }
       }
       LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), alignment: .top)], spacing: 20) {
+        ForEach(player.qqLibrary.collections[.albums] ?? []) { item in QQItemLink(item:item,width:150) }
         ForEach(c.albums) { a in CloudAlbumTile(album: a, width: 160).contextMenu { PinAction(shelf: shelf, item: .album(a)) } }
       }.padding()
     }.navigationTitle("收藏的专辑")
-      .toolbar { ManageShelf(shelf: shelf, kind: .album) }
-      .task { await c.load(.album, from: cloud.service) }
-      .refreshable { await c.load(.album, from: cloud.service, force: true) }
+      .toolbar { if cloud.account != nil { ManageShelf(shelf: shelf, kind: .album) } }
+      .task(id:ObjectIdentifier(player.qqLibrary)) {
+        await player.qqLibrary.sync(.albums,catalog:player.qqCatalog)
+        if cloud.account != nil { await c.load(.album, from: cloud.service) }
+      }
+      .refreshable {
+        await player.qqLibrary.sync(.albums,catalog:player.qqCatalog,force:true)
+        if cloud.account != nil { await c.load(.album, from: cloud.service, force: true) }
+      }
   }
 }
 
 struct FollowedArtistsView: View {
+  @Environment(Player.self) private var player
   let shelf: LibraryShelf
   @Environment(CloudConnection.self) private var cloud
   var body: some View {
     let c = cloud.collections
     List {
-      if c.artists.isEmpty { state(c, .artist, empty: "还没有关注艺人", icon: "music.microphone") }
+      if c.artists.isEmpty && (player.qqLibrary.collections[.singers] ?? []).isEmpty {
+        if player.qqLibrary.loading.contains(.singers) { ProgressView() }
+        else if player.qqLibrary.errors.contains(.singers) {
+          Button("重新加载 QQ 音乐收藏") { Task { await player.qqLibrary.sync(.singers,catalog:player.qqCatalog,force:true) } }
+        } else if cloud.account != nil { state(c, .artist, empty:"还没有关注艺人",icon:"music.microphone") }
+        else { ContentUnavailableView("还没有关注艺人",systemImage:"music.microphone") }
+      }
+      ForEach(player.qqLibrary.collections[.singers] ?? []) { item in QQItemLink(item:item) }
       ForEach(c.artists) { a in ArtistRow(artist: a).contextMenu { PinAction(shelf: shelf, item: .artist(a)) } }
     }.listStyle(.plain).navigationTitle("关注的艺人")
-      .toolbar { ManageShelf(shelf: shelf, kind: .artist) }
-      .task { await c.load(.artist, from: cloud.service) }
-      .refreshable { await c.load(.artist, from: cloud.service, force: true) }
+      .toolbar { if cloud.account != nil { ManageShelf(shelf: shelf, kind: .artist) } }
+      .task(id:ObjectIdentifier(player.qqLibrary)) {
+        await player.qqLibrary.sync(.singers,catalog:player.qqCatalog)
+        if cloud.account != nil { await c.load(.artist, from: cloud.service) }
+      }
+      .refreshable {
+        await player.qqLibrary.sync(.singers,catalog:player.qqCatalog,force:true)
+        if cloud.account != nil { await c.load(.artist, from: cloud.service, force: true) }
+      }
   }
 }
 

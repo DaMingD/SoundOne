@@ -11,6 +11,11 @@ struct Artwork: View {
       .aspectRatio(1, contentMode: .fit)
       .overlay {
         if let image { Image(uiImage: image).resizable().scaledToFill() }
+        else {
+          GeometryReader { geometry in
+            RecordPlaceholder(seed:String(id),side:min(geometry.size.width,geometry.size.height))
+          }
+        }
       }
       .clipShape(.rect(cornerRadius: radius))
       .task(id: id) {
@@ -18,7 +23,10 @@ struct Artwork: View {
           loaded = (id, hit)
           return
         }
-        loaded = nil
+        // Keep the list thumbnail visible while the full cover loads.
+        if !thumbnail, let preview = OnlineCatalog.shared.thumbnailPreview(id) {
+          loaded = (id,preview)
+        } else { loaded = nil }
         // Online details may still be on their way; look again a few times.
         for attempt in 0..<(id < 0 ? 4 : 1) {
           if attempt > 0 {
@@ -73,6 +81,7 @@ struct SongRow: View {
   /// Chart position, shown instead of the cover's left edge.
   var rank: Int? = nil
   var rankChange: Int? = nil
+  var trackIndex: Int? = nil
   var detail: String? = nil
   var loginAction: (() -> Void)? = nil
   var body: some View {
@@ -82,7 +91,10 @@ struct SongRow: View {
       if inQueue { player.jump(to: song) } else { player.select(song, in: queue, from: source) }
     } label: {
       HStack(spacing: 13) {
-        if let rank {
+        if let trackIndex {
+          Text(String(trackIndex)).font(.subheadline.monospacedDigit())
+            .foregroundStyle(.secondary).frame(minWidth:22)
+        } else if let rank {
           VStack(spacing: 1) {
             Text("\(rank)").font(.headline.monospacedDigit()).foregroundStyle(rank <= 3 ? Color.pink : .secondary)
             RankChange(change: rankChange)
