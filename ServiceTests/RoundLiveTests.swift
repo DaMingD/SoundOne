@@ -994,3 +994,24 @@ extension RoundLiveTests {
     print("QQ playlist",id,count,info?.total ?? 0,"reply previews",hot.items.flatMap(\.preview).count)
   }
 }
+
+extension RoundLiveTests {
+  func testNanQuanArtistCatalog() async throws {
+    let name = "南拳妈妈"
+    let qq = QQCatalog()
+    let page = try await qq.searchPage(name,offset:0,category:"艺人")
+    let net = CloudService()
+    let result = try await net.combinedSearch(name)
+    let artist = try XCTUnwrap(result.artists.first { $0.name == name })
+    let match = try XCTUnwrap(ArtistCatalog.match(artist,page.qqItems))
+    let hot = try await qq.detailPage(match,tab:.hot,offset:0)
+    let info = try await net.artistInfo(artist.id)
+    let groups = UnifiedSearch.grouped(ArtistCatalog.merge(info.hot,hot.tracks))
+    for title in ["下雨天","牡丹江","你不像她"] {
+      let songs = groups.filter { $0.primary.title == title }
+      let choices = songs.flatMap { [$0.primary,$0.alternate].compactMap { $0 } }
+      print("ARTCHECK",title,songs.count,choices.map { ($0.id.platform.rawValue,$0.unplayable != nil,$0.durationMS ?? 0,$0.album ?? "") })
+      XCTAssertTrue(choices.contains { $0.id.platform == .qq && $0.unplayable == nil })
+    }
+  }
+}

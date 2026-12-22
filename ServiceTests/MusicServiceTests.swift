@@ -692,7 +692,9 @@ extension MusicServiceTests {
     XCTAssertEqual(liked.tracks.count,1)
     XCTAssertEqual(liked.next,2)
     let track = try XCTUnwrap(liked.tracks.first)
-    let params = try QQCatalog.favoriteParams(track)
+    XCTAssertThrowsError(try QQCatalog.favoriteParams(track,metadata:["dirinfo":["id":0,"title":"喜欢"]]))
+    let params = try QQCatalog.favoriteParams(track,metadata:["dirinfo":["id":"12345678901","title":"喜欢"]])
+    XCTAssertEqual(params["tid"] as? Int,12345678901)
     XCTAssertEqual(params["dirId"] as? Int,201)
     XCTAssertEqual(params["v_songInfo"] as? [[String:Int]], [["songId":45,"songType":0]])
     let detail = try QQCatalog.libraryPage(.album("abc"),["songList":[["songInfo":song]]],offset:0,size:30)
@@ -718,6 +720,24 @@ extension MusicServiceTests {
                          duration: Int = 205000, isrc: String? = nil) -> MusicStudio.MusicTrack {
     .init(id:.init(platform:platform,origin:.online,rawID:"123"),title:title,artist:artist,
           album:"黑白灰",artwork:nil,durationMS:duration,isrc:isrc)
+  }
+
+  func testArtistMatchingAndAvailability() {
+    var artist = CloudArtist(id:1,name:"南拳妈妈")
+    artist.alias = ["Nan Quan Mama"]
+    let match = QQPage.Item.artist("band","Nan Quan Mama")
+    XCTAssertEqual(ArtistCatalog.match(artist,[match]),match.id)
+    XCTAssertNil(ArtistCatalog.match(artist,[.artist("cover","南拳妈妈翻唱")]))
+    XCTAssertNil(ArtistCatalog.match(artist,[match,.artist("other","Nan Quan Mama")]))
+    var blocked = recording(.cloud)
+    blocked.unplayable = "不可播"
+    let qq = recording(.qq)
+    let groups = UnifiedSearch.grouped(ArtistCatalog.merge([blocked],[qq,recording(.qq,title:"十年 Live")]))
+    XCTAssertEqual(groups.first?.alternate?.id,qq.id)
+    for loggedIn in [false,true] {
+      XCTAssertGreaterThan(UnifiedSearch.preference(qq,qqSignedIn:loggedIn,qqVIP:false,cloudVIP:false),
+                           UnifiedSearch.preference(blocked,qqSignedIn:loggedIn,qqVIP:false,cloudVIP:true))
+    }
   }
 
   func testUnifiedRecordingIdentity() {
@@ -1147,6 +1167,91 @@ extension MusicServiceTests {
   }
 
   #if DEBUG
+  func testFavoriteLocalFallbackPersistsOnlyForOwner() async throws {
+    let suite = "local.likes." + UUID().uuidString
+    let prefs = try XCTUnwrap(UserDefaults(suiteName:suite))
+    defer { prefs.removePersistentDomain(forName:suite) }
+    let track = recording(.qq)
+    let song = try XCTUnwrap(OnlineCatalog.shared.song(for:track))
+    let first = QQLibraryState(owner:"1",prefs:prefs)
+    first.applyFavorite(track,song:song,desired:true,localOnly:true)
+    let state = QQLibraryState(owner:"1",prefs:prefs)
+    XCTAssertTrue(state.liked.contains(track.id))
+    XCTAssertEqual(state.favorites,[song])
+    XCTAssertTrue(QQLibraryState(owner:"2",prefs:prefs).favorites.isEmpty)
+    await state.sync(.liked,force:true) { _ in QQPage() }
+    XCTAssertEqual(state.favorites,[song])
+    state.applyFavorite(track,song:song,desired:false,localOnly:true)
+    XCTAssertEqual(state.localCount,0)
+    XCTAssertTrue(QQLibraryState(owner:"1",prefs:prefs).favorites.isEmpty)
+    await state.sync(.liked,force:true) { _ in QQPage(tracks:[track]) }
+    state.applyFavorite(track,song:song,desired:false,localOnly:true)
+    let restored = QQLibraryState(owner:"1",prefs:prefs)
+    await restored.sync(.liked,force:true) { _ in QQPage(tracks:[track]) }
+    XCTAssertTrue(restored.favorites.isEmpty)
+    XCTAssertTrue(restored.hasLocalChange(track.id))
+    restored.applyFavorite(track,song:song,desired:true,localOnly:true)
+    XCTAssertEqual(restored.favorites,[song])
+    XCTAssertEqual(restored.localCount,0)
+    restored.applyFavorite(track,song:song,desired:false,localOnly:true)
+    await restored.sync(.liked,force:true) { _ in QQPage() }
+    XCTAssertEqual(restored.localCount,0)
+  }
+
+  func testQQFavoriteConfirmationAndRecovery() async throws {
+    var account = QQSession(method:.wechat,user:"51",key:"fixture",encryptedUser:"owner")
+    var catalog = QQCatalog(login:{ account })
+    let row: [String:Any] = ["mid":"rainTest","id":56,"type":0,"title":"下雨天","singer":[["name":"南拳妈妈"]]]
+    let track = try XCTUnwrap(QQCatalog.track(row))
+    var methods = [String]()
+    var response: [String:Any] = [:]
+    var rows = [row]
+    var timeout = false
+    var change = false
+    var total = 1
+    catalog.testTransport = { request in
+      let json = try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(request.httpBody)) as? [String:Any])
+      let key = json["req_0"] == nil ? "req" : "req_0"
+      let req = try XCTUnwrap(json[key] as? [String:Any])
+      let name = try XCTUnwrap(req["method"] as? String)
+      methods.append(name)
+      let params = try XCTUnwrap(req["param"] as? [String:Any])
+      var body = response
+      if name == "CgiGetDiss" {
+        XCTAssertEqual(params["enc_host_uin"] as? String,"owner")
+        body = ["dirinfo":["id":9999,"title":"喜欢"],"songlist":rows,"total_song_num":total,"hasmore":false]
+      } else {
+        XCTAssertEqual(key,"req_0")
+        XCTAssertEqual((json["comm"] as? [String:Any])?["tmeLoginType"] as? Int,1)
+        XCTAssertEqual(params["tid"] as? Int,9999)
+        if timeout { throw URLError(.timedOut) }
+        XCTAssertEqual(params["dirId"] as? Int,201)
+        XCTAssertEqual(params["v_songInfo"] as? [[String:Int]],[["songId":56,"songType":0]])
+      }
+      if change { account = QQSession(method:.qq,user:"52",key:"other") }
+      return (try JSONSerialization.data(withJSONObject:["code":0,key:["code":0,"data":body]]),
+              HTTPURLResponse(url:request.url!,statusCode:200,httpVersion:nil,headerFields:nil)!)
+    }
+    try await catalog.setFavorite(track,liked:true)
+    rows = []
+    total = 0
+    timeout = true
+    try await catalog.setFavorite(track,liked:false)
+    timeout = false
+    XCTAssertEqual(methods,["CgiGetDiss","AddSonglist","CgiGetDiss","CgiGetDiss","DelSonglist","CgiGetDiss"])
+    response = ["retCode":"0"]
+    try await catalog.setFavorite(track,liked:true)
+    XCTAssertEqual(methods.last,"AddSonglist")
+    total = 1
+    response = ["retCode":80092]
+    do { try await catalog.setFavorite(track,liked:false); XCTFail("不完整列表不能证明取消成功") }
+    catch QQCatalog.Failure.rejected(80092) {}
+    change = true
+    do { try await catalog.setFavorite(track,liked:true); XCTFail("账号已切换") }
+    catch is CancellationError {}
+    XCTAssertEqual(methods.last,"CgiGetDiss")
+  }
+
   func testQQPlaylistWriteTransportAndSwitch() async throws {
     var account = QQSession(method:.wechat,user:"51",key:"fixture")
     var catalog = QQCatalog(login:{ account })

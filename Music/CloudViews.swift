@@ -15,6 +15,10 @@ struct LikedSongsView: View {
     let songs = LibrarySongs.favorites(net,qq.favorites,source:selected,query:query)
     ScrollView {
       VStack(alignment:.leading,spacing:14) {
+        if selected != .cloud && qq.localCount > 0 {
+          Label("\(qq.localCount) 项收藏变更仅在本机生效",systemImage:"iphone")
+            .font(.footnote).foregroundStyle(.secondary)
+        }
         if selected != .cloud && qq.errors.contains(.liked) {
           Button("QQ 音乐收藏同步失败，轻点重试") { Task { await qq.sync(.liked,catalog:player.qqCatalog,force:true) } }
         }

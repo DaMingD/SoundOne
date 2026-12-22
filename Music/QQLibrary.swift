@@ -134,12 +134,20 @@ extension QQCatalog {
     return page
   }
 
-  static func favoriteParams(_ track: MusicTrack) throws -> [String:Any] {
+  static func songEntry(_ track: MusicTrack) throws -> [String:Int] {
     guard track.id.platform == .qq, let id = track.qqSongID, id > 0, let type = track.qqType else {
       throw Failure.malformed
     }
     let writeType = [0,1].contains(type) ? 0 : ([5,111,112,113].contains(type) ? type : 1)
-    return ["dirId":201, "tid":0, "bFmtUtf8":true, "v_songInfo":[["songId":id, "songType":writeType]]]
+    return ["songId":id, "songType":writeType]
+  }
+
+  static func favoriteParams(_ track: MusicTrack, metadata:[String:Any]) throws -> [String:Any] {
+    guard let info = metadata["dirinfo"] as? [String:Any],
+          let tid = info["id"] as? Int ?? Int(info["id"] as? String ?? ""), tid > 0,
+          let name = info["title"] as? String, !name.isEmpty else { throw LibraryIssue.identity }
+    if let dir = info["dirid"] ?? info["dirId"], String(describing:dir) != "201" { throw LibraryIssue.identity }
+    return ["dirId":201, "tid":tid, "dirName":name, "bFmtUtf8":true, "v_songInfo":[try songEntry(track)]]
   }
 
   static func createdPlaylist(_ body:[String:Any]) throws -> QQPage.Item {
@@ -155,8 +163,8 @@ extension QQCatalog {
     var seen = Set<Int>()
     var rows = [[String:Int]]()
     for track in tracks {
-      let fields = try favoriteParams(track)
-      guard let row = (fields["v_songInfo"] as? [[String:Int]])?.first, let key = row["songId"] else { throw Failure.malformed }
+      let row = try songEntry(track)
+      guard let key = row["songId"] else { throw Failure.malformed }
       if seen.insert(key).inserted { rows.append(row) }
     }
     return ["dirId":dir,"tid":id,"bFmtUtf8":true,"v_songInfo":rows]
@@ -187,15 +195,120 @@ extension QQCatalog {
     guard let account = login?(), account.valid else { throw PlaybackFailure.loginRequired }
     let song = track.qqSongID == nil || track.qqType == nil ? try await detail(track.id) : track
     guard login?()?.key == account.key, login?()?.user == account.user else { throw CancellationError() }
-    let body = try await rpc("music.musicasset.PlaylistDetailWrite", liked ? "AddSonglist" : "DelSonglist",
-                             Self.favoriteParams(song), account:account)
-    guard body["retCode"] as? Int == 0 else { throw LibraryIssue.write }
+    guard let owner = account.encryptedUser, !owner.isEmpty else { throw LibraryIssue.identity }
+    let metadata = try await rpc("music.srfDissInfo.DissInfo","CgiGetDiss",
+      ["song_begin":0,"song_num":1,"tag":true,"userinfo":true,"orderlist":true,
+       "disstid":0,"dirid":201,"enc_host_uin":owner],account:account)
+    let params = try Self.favoriteParams(song,metadata:metadata)
+    do {
+      let body = try await rpc("music.musicasset.PlaylistDetailWrite", liked ? "AddSonglist" : "DelSonglist",
+                               params, account:account)
+      guard let code = body["retCode"] as? Int ?? Int(body["retCode"] as? String ?? "") else {
+        throw LibraryIssue.write
+      }
+      guard code == 0 else { throw Failure.rejected(code) }
+    } catch {
+      try Task.checkCancellation()
+      guard !(error is CancellationError), login?()?.key == account.key, login?()?.user == account.user else {
+        throw CancellationError()
+      }
+      // Never repeat an ambiguous write. Confirm the requested end state from the owner's list.
+      let confirmed = try? await favoriteMatches(song, liked:liked, account:account)
+      try Task.checkCancellation()
+      guard login?()?.key == account.key, login?()?.user == account.user else { throw CancellationError() }
+      guard confirmed == true else { throw error }
+    }
+  }
+
+  @MainActor private func favoriteMatches(_ song: MusicTrack, liked: Bool, account: QQSession) async throws -> Bool {
+    guard let owner = account.encryptedUser, !owner.isEmpty else { throw LibraryIssue.identity }
+    var offset = 0
+    for _ in 0..<5 {
+      try Task.checkCancellation()
+      guard login?()?.key == account.key, login?()?.user == account.user else { throw CancellationError() }
+      let body = try await rpc("music.srfDissInfo.DissInfo","CgiGetDiss",
+        ["song_begin":offset,"song_num":100,"tag":true,"userinfo":true,"orderlist":true,
+         "disstid":0,"dirid":201,"enc_host_uin":owner], account:account)
+      let page = try Self.libraryPage(.liked,body,offset:offset,size:100)
+      if page.tracks.contains(where:{ $0.id == song.id || $0.qqSongID == song.qqSongID }) { return liked }
+      // A truncated or partially decoded page cannot prove absence.
+      guard let rows = body["songlist"] as? [[String:Any]], rows.count == page.tracks.count else { return false }
+      guard let next = page.next else {
+        guard let total = body["total_song_num"] as? Int ?? body["total"] as? Int else { return false }
+        return !liked && offset + rows.count == total
+      }
+      guard next > offset else { return false }
+      offset = next
+    }
+    return false
   }
 }
 
 @MainActor @Observable final class QQLibraryState {
   var liked = Set<TrackID>()
   var favorites = [Song]()
+  private struct LocalLikes: Codable {
+    var added = [MusicTrack]()
+    var hidden = Set<TrackID>()
+  }
+  private var local = LocalLikes()
+  private let storageKey: String?
+  private let prefs: UserDefaults
+  var localCount: Int { local.added.count + local.hidden.count }
+
+  init(owner: String? = nil, prefs: UserDefaults = .musicPreferences) {
+    self.prefs = prefs
+    storageKey = owner.map { "qq.localLikes.v1." + $0 }
+    if let storageKey, let data = prefs.data(forKey:storageKey),
+       let saved = try? JSONDecoder().decode(LocalLikes.self,from:data) {
+      local = saved
+      replaceLikes([],complete:false)
+    }
+  }
+
+  private func saveLocal() {
+    guard let storageKey else { return }
+    if localCount == 0 { prefs.removeObject(forKey:storageKey) }
+    else if let data = try? JSONEncoder().encode(local) { prefs.set(data,forKey:storageKey) }
+  }
+
+  private func replaceLikes(_ tracks:[MusicTrack], complete:Bool) {
+    let ids = Set(tracks.map(\.id))
+    if complete && localCount > 0 {
+      let count = localCount
+      local.added.removeAll { ids.contains($0.id) }
+      local.hidden.formIntersection(ids)
+      if count != localCount { saveLocal() }
+    }
+    let added = local.added.filter { !ids.contains($0.id) }
+    let visible = added + tracks.filter { !local.hidden.contains($0.id) }
+    liked = Set(visible.map(\.id))
+    favorites = OnlineCatalog.shared.songs(for:visible)
+  }
+
+  // A second tap on a local override undoes it without mutating remote favorites.
+  func hasLocalChange(_ id:TrackID) -> Bool {
+    local.hidden.contains(id) || local.added.contains { $0.id == id }
+  }
+
+  func applyFavorite(_ track:MusicTrack, song:Song, desired:Bool, localOnly:Bool) {
+    if hasLocalChange(track.id) {
+      local.added.removeAll { $0.id == track.id }
+      local.hidden.remove(track.id)
+      saveLocal()
+    } else if localOnly {
+      if desired { local.added.insert(track,at:0) } else { local.hidden.insert(track.id) }
+      saveLocal()
+    }
+    revision += 1
+    loaded.removeAll()
+    favorites.removeAll { $0.id == song.id }
+    if desired {
+      favorites.insert(song,at:0)
+      liked.insert(track.id)
+    } else { liked.remove(track.id) }
+  }
+
   var playlistWrites = Set<Int>()
   private(set) var playlistVersions = [QQSection:Int]()
   private var createdVersion = 0
@@ -271,8 +384,7 @@ extension QQCatalog {
         if section == .liked {
           guard version == revision else { return }
           if page.next == nil || favorites.isEmpty {
-            favorites = OnlineCatalog.shared.songs(for:songs)
-            liked = ids
+            replaceLikes(songs,complete:page.next == nil)
           }
         }
         guard let next = page.next else { break }
@@ -360,10 +472,9 @@ extension QQCatalog {
       if loaded.count == offset {
         loaded += result.tracks
         if result.next == nil {
-          liked = Set(loaded.map(\.id))
-          favorites = OnlineCatalog.shared.songs(for:loaded)
+          replaceLikes(loaded,complete:true)
           loaded.removeAll()
-        } else { liked.formUnion(result.tracks.map(\.id)) }
+        } else { liked.formUnion(result.tracks.map(\.id).filter { !local.hidden.contains($0) }) }
       }
     }
     return result

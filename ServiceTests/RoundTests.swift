@@ -850,10 +850,12 @@ extension RoundTests {
     { url in
       let host = url.host ?? ""
       await probe.begin(host)
-      defer { Task { await probe.end() } }
-      if failing.contains(host) { return nil }
-      try? await Task.sleep(for: slow.contains(host) ? .seconds(10) : delay)
-      return Task.isCancelled ? nil : Data(host.utf8)
+      if !failing.contains(host) {
+        try? await Task.sleep(for: slow.contains(host) ? .seconds(10) : delay)
+      }
+      // Finish counting before the network hands this slot to the next request.
+      await probe.end()
+      return Task.isCancelled || failing.contains(host) ? nil : Data(host.utf8)
     }
   }
 

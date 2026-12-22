@@ -121,8 +121,8 @@ struct QQCatalog {
                            [.init(name: "data", value: String(decoding: json, as: UTF8.self))])
   }
 
-  private static func responseBody(_ data: Data) throws -> [String: Any] {
-    guard let req = try checked(data)["req"] as? [String: Any] else { throw Failure.malformed }
+  private static func responseBody(_ data: Data, key:String = "req") throws -> [String: Any] {
+    guard let req = try checked(data)[key] as? [String: Any] else { throw Failure.malformed }
     try validate(req)
     guard let body = req["data"] as? [String: Any] else { throw Failure.malformed }
     return body
@@ -220,7 +220,15 @@ extension QQCatalog {
     request.cachePolicy = .reloadIgnoringLocalCacheData
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.setValue(account.cookie, forHTTPHeaderField: "Cookie")
-    request.httpBody = try JSONSerialization.data(withJSONObject: ["comm":comm, "req":req])
+    let favoriteWrite = module == "music.musicasset.PlaylistDetailWrite" && params["dirId"] as? Int == 201
+    let requestKey = favoriteWrite ? "req_0" : "req"
+    var context: [String:Any] = comm
+    if favoriteWrite {
+      context = ["ct":11, "cv":14090008, "v":14090008, "chid":"10003505",
+                 "tmeAppID":"qqmusic", "format":"json", "qq":account.user, "authst":account.key,
+                 "tmeLoginType":account.phoneLoginType ?? (account.method == .qq ? 2 : 1)]
+    }
+    request.httpBody = try JSONSerialization.data(withJSONObject: ["comm":context, requestKey:req])
     #if DEBUG
     let (data,response): (Data,URLResponse)
     if let testTransport { (data,response) = try await testTransport(request) }
@@ -234,7 +242,7 @@ extension QQCatalog {
     }
     guard let http = response as? HTTPURLResponse else { throw Failure.malformed }
     guard http.statusCode == 200 else { throw Failure.http(http.statusCode) }
-    return try Self.responseBody(data)
+    return try Self.responseBody(data,key:requestKey)
   }
 
   @MainActor func searchPage(_ text: String, offset: Int, category: String = "歌曲") async throws -> CloudService.SearchPage {

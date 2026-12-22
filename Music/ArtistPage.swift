@@ -5,6 +5,11 @@ import SwiftUI
 /// and the full biography.
 struct CloudArtistView: View {
   let artist: CloudArtist
+  var candidates: [QQPage.Item] = []
+  @State private var counterpart: QQSection?
+  @State private var extraHot: QQPage?
+  @State private var catalogFailed = false
+  @State private var catalogRetry = 0
   @Environment(Player.self) private var player
   @Environment(CloudConnection.self) private var cloud
   @State private var info: ArtistInfo?
@@ -37,6 +42,21 @@ struct CloudArtistView: View {
     .navigationTitle(showTitle ? (info?.artist.name ?? artist.name) : "").navigationBarTitleDisplayMode(.inline)
     .toolbarBackground(showTitle ? .automatic : .hidden, for: .navigationBar)
     .environment(\.queueSource, "艺人 · " + artist.name)
+    .task(id: catalogRetry) {
+      catalogFailed = false
+      do {
+        var match = ArtistCatalog.match(artist, candidates)
+        if match == nil {
+          let page = try await QQCatalog().searchPage(artist.name,offset:0,category:"艺人")
+          match = ArtistCatalog.match(artist,page.qqItems)
+        }
+        guard let match, !Task.isCancelled else { return }
+        counterpart = match
+        let page = try await QQCatalog().detailPage(match,tab:.hot,offset:0)
+        try Task.checkCancellation()
+        extraHot = page
+      } catch { if !Task.isCancelled { catalogFailed = true } }
+    }
     .task(id: attempt) {
       failure = nil
       do {
@@ -58,6 +78,10 @@ struct CloudArtistView: View {
       ZStack(alignment: .bottomLeading) {
         ZStack {
           tint
+          if case .singer(let mid) = counterpart,
+             let url = URL(string:"https://y.gtimg.cn/music/photo_new/T001R500x500M000\(mid).jpg") {
+            RemoteImage(url:url,size:500)
+          }
           if let url = info?.artist.cover ?? artist.cover { RemoteImage(url: url, size: 1000) }
         }
         // Clip after parallax so the translated photo cannot spill into the tabs.
@@ -77,7 +101,7 @@ struct CloudArtistView: View {
               Text(alias).font(.subheadline).foregroundStyle(.secondary)
             }
             if let a = info?.artist {
-              Text([a.musicSize.map { "\($0) 首歌曲" }, a.albumSize.map { "\($0) 张专辑" }, a.mvSize.flatMap { $0 > 0 ? "\($0) 个 MV" : nil }]
+              Text([counterpart == nil ? a.musicSize.map { "\($0) 首歌曲" } : nil, a.albumSize.map { "\($0) 张专辑" }, a.mvSize.flatMap { $0 > 0 ? "\($0) 个 MV" : nil }]
                 .compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
             }
           }
@@ -123,15 +147,16 @@ struct CloudArtistView: View {
         }.scrollIndicators(.hidden)
         switch tab {
         case .hot:
-          let songs = OnlineCatalog.shared.songs(for: info.hot)
           LatestRelease(artistID: artist.id, known: info.hot)
-          PlayAllBar(songs: songs)
-          SongList(songs: songs)
-        case .songs: ArtistAllSongs(artistID: artist.id)
+          ArtistSongs(cloud:info.hot, extra:extraHot?.tracks ?? [])
+        case .songs: ArtistAllSongs(artistID: artist.id, counterpart:counterpart, initial:extraHot)
         case .albums: ArtistAlbums(artistID: artist.id, known: info.hot)
         case .mvs: ArtistMVs(artistID: artist.id)
         case .about: ArtistAbout(artistID: artist.id, brief: info.artist.briefDesc)
         case .similar: SimilarArtists(artistID: artist.id)
+        }
+        if catalogFailed && (tab == .hot || tab == .songs) {
+          Button("部分歌曲加载失败，轻点重试") { catalogRetry += 1 }.font(.footnote)
         }
         if let url = URL(string: "https://music.163.com/artist?id=\(artist.id)") {
           ShareLink(item: url, subject: Text(artist.name)) { Label("分享艺人", systemImage: "square.and.arrow.up") }
@@ -139,6 +164,7 @@ struct CloudArtistView: View {
         }
       }.padding(.bottom, 30)
     } else if let failure {
+      if let extraHot { ArtistSongs(cloud:[],extra:extraHot.tracks) }
       ContentUnavailableView {
         Label("加载失败", systemImage: "wifi.exclamationmark")
       } description: { Text(failure) } actions: { Button("重试") { attempt += 1 } }
@@ -183,8 +209,54 @@ private struct LatestRelease: View {
   }
 }
 
+enum ArtistCatalog {
+  static func match(_ artist:CloudArtist,_ items:[QQPage.Item]) -> QQSection? {
+    func key(_ value:String) -> String {
+      value.folding(options:[.widthInsensitive,.caseInsensitive],locale:Locale(identifier:"en_US_POSIX"))
+        .filter { !$0.isWhitespace }
+    }
+    for name in [artist.name] + (artist.alias ?? []) where !key(name).isEmpty {
+      let hits = Set(items.compactMap { item -> QQSection? in
+        guard case .singer(let mid) = item.id, QQCatalog.valid(mid), key(item.name) == key(name) else { return nil }
+        return item.id
+      })
+      if !hits.isEmpty { return hits.count == 1 ? hits.first : nil }
+    }
+    return nil
+  }
+
+  static func merge(_ first:[MusicTrack],_ second:[MusicTrack]) -> [MusicTrack] {
+    var tracks = [MusicTrack]()
+    for i in 0..<max(first.count,second.count) {
+      if i < first.count { tracks.append(first[i]) }
+      if i < second.count { tracks.append(second[i]) }
+    }
+    return tracks
+  }
+}
+
+private struct ArtistSongs: View {
+  let cloud:[MusicTrack]
+  let extra:[MusicTrack]
+  @State private var source:MusicPlatform?
+  var body: some View {
+    if !extra.isEmpty && !cloud.isEmpty {
+      HStack {
+        Spacer()
+        SourceMenu(source:$source).accessibilityIdentifier("artistSources")
+      }
+    }
+    UnifiedSongs(tracks:ArtistCatalog.merge(cloud,extra),term:nil,hqOnly:false,commit:{},source:$source)
+  }
+}
+
 private struct ArtistAllSongs: View {
   let artistID: Int64
+  let counterpart: QQSection?
+  let initial: QQPage?
+  @State private var extra = Pager<MusicTrack>()
+  @State private var loadingExtra = false
+  @State private var extraFailed = false
   @Environment(Player.self) private var player
   @State private var newest = false
   @State private var pager = Pager<MusicTrack>()
@@ -193,30 +265,57 @@ private struct ArtistAllSongs: View {
   @State private var generation = 0
   private var more: Bool { pager.more }
   var body: some View {
-    let songs = OnlineCatalog.shared.songs(for: pager.items)
+    let additional = extra.items.isEmpty && !newest ? (initial?.tracks ?? []) : extra.items
     VStack(alignment: .leading, spacing: 12) {
       Picker("排序", selection: $newest) {
         Text("最热").tag(false)
         Text("最新").tag(true)
       }.pickerStyle(.segmented)
-      if !songs.isEmpty {
-        PlayAllBar(songs: songs)
-        SongList(songs: songs)
-      } else if !more {
+      if !pager.items.isEmpty || !additional.isEmpty {
+        ArtistSongs(cloud:pager.items,extra:additional)
+      } else if !more && (counterpart == nil || !extra.more) {
         ContentUnavailableView("暂无歌曲", systemImage: "music.note")
       }
       if let failure { Text(failure).font(.footnote).foregroundStyle(.secondary) }
-      if more {
-        Button(loading ? "正在加载…" : failure == nil ? "加载更多" : "重试") { Task { await page() } }.disabled(loading)
-          .frame(maxWidth: .infinity).task { if pager.items.isEmpty { await page() } }
+      if more || (counterpart != nil && extra.more) {
+        Button(loading || loadingExtra ? "正在加载…" : failure == nil && !extraFailed ? "加载更多" : "重试") {
+          Task { await page() }
+          Task { await extraPage() }
+        }.disabled(loading || loadingExtra)
       }
-    }.onChange(of: newest) {
+    }
+    .task(id:newest) {
       generation += 1
       failure = nil
       pager = Pager()
       loading = false
-      Task { await page() }
+      await page()
     }
+    .task(id:"\(newest)-\(String(describing:counterpart))-\(initial != nil)") {
+      extra = Pager()
+      extraFailed = false
+      loadingExtra = false
+      if !newest, let initial {
+        extra.absorb(initial.tracks,serverHasMore:initial.next != nil,rawCount:initial.next)
+      } else { await extraPage() }
+    }
+  }
+
+  private func extraPage() async {
+    guard let counterpart, extra.more, !loadingExtra else { return }
+    loadingExtra = true
+    let order = newest
+    let offset = extra.cursor
+    do {
+      let next = try await QQCatalog().detailPage(counterpart,tab:order ? .latest : .hot,offset:offset)
+      guard !Task.isCancelled, order == newest else { return }
+      extra.absorb(next.tracks,serverHasMore:next.next != nil,rawCount:next.next.map { $0 - offset })
+      extraFailed = false
+    } catch {
+      guard !Task.isCancelled, order == newest else { return }
+      extraFailed = true
+    }
+    loadingExtra = false
   }
   private func page() async {
     guard !loading, pager.more else { return }

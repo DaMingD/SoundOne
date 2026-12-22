@@ -655,3 +655,29 @@ extension WelcomeTests {
     snapshot("收藏搜索",app)
   }
 }
+
+extension WelcomeTests {
+  func testMergedNanQuanArtist() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    app.tabBars.buttons.element(boundBy:4).tap()
+    let field = app.textFields["searchInput"]
+    field.tap()
+    field.typeText("南拳妈妈\n")
+    let artist = app.buttons["artist-南拳妈妈"]
+    guard artist.waitForExistence(timeout:35) else { return XCTFail("未找到南拳妈妈") }
+    artist.tap()
+    let filter = app.buttons["artistSources"].firstMatch
+    guard filter.waitForExistence(timeout:40) else { return XCTFail("歌手页未合并") }
+    let rain = app.buttons.matching(NSPredicate(format:"identifier BEGINSWITH 'song-' AND label CONTAINS '下雨天'")).firstMatch
+    XCTAssertTrue(rain.waitForExistence(timeout:10))
+    XCTAssertFalse(rain.label.contains("不可播"))
+    snapshot("南拳妈妈热门",app)
+    app.buttons["artistTab-全部歌曲"].tap()
+    XCTAssertTrue(app.segmentedControls.buttons["最新"].waitForExistence(timeout:6))
+    XCTAssertTrue(rain.waitForExistence(timeout:25))
+    XCTAssertFalse(rain.label.contains("不可播"))
+    rain.tap()
+    XCTAssertTrue(app.buttons["qqPhone"].waitForExistence(timeout:8))
+  }
+}

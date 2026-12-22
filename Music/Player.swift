@@ -226,7 +226,7 @@ extension EnvironmentValues {
     }
     richOrder.removeAll { richCache[$0] == nil }
     DownloadCenter.qq.use(account:qqUser, offlineOnly:qqUser == nil)
-    qqLibrary = QQLibraryState()
+    qqLibrary = QQLibraryState(owner:qqUser,prefs:prefs)
     if musicAccounts?.qqSession?.encryptedUser != nil {
       let state = qqLibrary
       Task {
@@ -1871,17 +1871,30 @@ extension EnvironmentValues {
         guard state === qqLibrary else { return }
         defer { state.pending.remove(track.id) }
         do {
-          try await qqCatalog.setFavorite(track, liked:desired)
+          let undo = state.hasLocalChange(track.id)
+          var localOnly = undo
+          if !undo {
+            do { try await qqCatalog.setFavorite(track, liked:desired) }
+            catch QQCatalog.Failure.rejected(500026) { localOnly = true }
+          }
           guard state === qqLibrary else { return }
-          state.favorites.removeAll { $0.id == song.id }
-          if desired { state.favorites.insert(song, at:0) }
-          if desired { state.liked.insert(track.id) } else { state.liked.remove(track.id) }
-          state.revision += 1
-          if desired { DownloadCenter.qq.likedSong(song) }
+          state.applyFavorite(track,song:song,desired:desired,localOnly:localOnly)
+          if desired && !undo { DownloadCenter.qq.likedSong(song) }
           remote.refresh(self)
-          show(desired ? "已收藏到 QQ 音乐" : "已取消 QQ 音乐收藏")
+          if undo { show("已撤销本机收藏变更") }
+          else if localOnly { show(desired ? "仅在本机收藏，未同步到云端" : "仅在本机取消，云端收藏未变") }
+          else { show(desired ? "已添加到我喜欢的音乐" : "已取消收藏") }
         } catch {
-          if state === qqLibrary { show("QQ 音乐未确认操作，请刷新资料库后重试") }
+          guard state === qqLibrary, !(error is CancellationError) else { return }
+          let action = desired ? "收藏" : "取消收藏"
+          switch error {
+          case QQCatalog.Failure.rejected(let code): show("\(action)未成功，服务返回 \(code)")
+          case QQCatalog.Failure.http(let status): show("\(action)未确认，网络请求返回 \(status)")
+          case QQCatalog.PlaybackFailure.loginRequired, ServiceError.invalidSession:
+            show("请重新登录 QQ 音乐后再试")
+          case is URLError: show("网络异常，暂时无法确认\(action)结果")
+          default: show("暂时无法确认\(action)结果，请刷新资料库")
+          }
         }
       }
       return

@@ -441,15 +441,19 @@ struct MusicSearch: View {
           Button("重新搜索") { retry += 1 }
         }.frame(maxWidth: .infinity).padding(.top, 40)
       }
-      if category == "艺人" && !result.qqItems.isEmpty {
-        QQCollectionStrip(title:"相关艺人",items:result.qqItems)
+      let artistOptions = category == "艺人" ? result.qqItems : UnifiedSearch.related(result.songs,term:key).artists
+      let visibleArtists = result.artists.prefix(category == "综合" ? 1 : result.artists.count)
+      let merged = Set(visibleArtists.compactMap { ArtistCatalog.match($0,artistOptions) })
+      let additionalArtists = artistOptions.filter { !merged.contains($0.id) }
+      if category == "艺人" && !additionalArtists.isEmpty && visibleArtists.isEmpty {
+        QQCollectionStrip(title:"艺人",items:additionalArtists)
       }
       if shows("艺人") && !result.artists.isEmpty {
         VStack(alignment: .leading, spacing: 12) {
           Text(category == "综合" ? "最佳结果" : "艺人").font(Layout.section)
-          ForEach(result.artists.prefix(category == "综合" ? 1 : result.artists.count)) { artist in
+          ForEach(visibleArtists) { artist in
             NavigationLink {
-              CloudArtistView(artist: artist).onAppear { commit() }
+              CloudArtistView(artist: artist, candidates:artistOptions).onAppear { commit() }
             } label: {
               HStack(spacing: 13) {
                 CloudCover(url: artist.cover, seed: String(artist.id), side: 62).clipShape(Circle())
@@ -467,6 +471,9 @@ struct MusicSearch: View {
             }.buttonStyle(.plain).accessibilityIdentifier("artist-\(artist.name)")
           }
         }.padding(.horizontal, 20)
+      }
+      if category == "艺人" && !additionalArtists.isEmpty && !visibleArtists.isEmpty {
+        QQCollectionStrip(title:"相关艺人",items:additionalArtists)
       }
       if shows("歌曲") && !result.songs.isEmpty {
         VStack(alignment: .leading, spacing: 8) {
@@ -506,8 +513,8 @@ struct MusicSearch: View {
       }
       if category == "综合" {
         let related = UnifiedSearch.related(result.songs,term:key)
-        if !related.artists.isEmpty {
-          QQCollectionStrip(title:"相关艺人",items:related.artists)
+        if !additionalArtists.isEmpty {
+          QQCollectionStrip(title:"相关艺人",items:additionalArtists)
         }
         if !result.albums.isEmpty || !related.albums.isEmpty {
           shelf("专辑") {
@@ -687,8 +694,8 @@ enum UnifiedSearch {
   }
 
   static func preference(_ track: MusicTrack, qqSignedIn: Bool, qqVIP: Bool, cloudVIP: Bool) -> Int {
+    if track.unplayable != nil { return -150 }
     if track.id.platform == .qq && !qqSignedIn { return -100 }
-    if track.unplayable != nil { return -50 }
     let quality = QualityPolicy.rank(track.maxLevel ?? "")
     if track.id.platform == .qq { return qqVIP ? 20 + quality : quality }
     if track.fee == 4 || (track.fee == 1 && !cloudVIP) { return -10 }
@@ -696,9 +703,9 @@ enum UnifiedSearch {
   }
 }
 
-private struct UnifiedSongs: View {
+struct UnifiedSongs: View {
   let tracks: [MusicTrack]
-  let term: String
+  let term: String?
   let hqOnly: Bool
   let commit: () -> Void
   @Environment(Player.self) private var player
@@ -775,7 +782,11 @@ private struct UnifiedSongs: View {
     .sheet(isPresented:$presentLogin) { QQAccountSheet() }
     .onChange(of:tracks, initial:true) {
       if let source, !tracks.contains(where:{ $0.id.platform == source }) { self.source = nil }
-      groups = UnifiedSearch.matches(tracks, term:term)
+      if let term { groups = UnifiedSearch.matches(tracks,term:term) }
+      else {
+        _ = OnlineCatalog.shared.songs(for:tracks)
+        groups = UnifiedSearch.grouped(tracks)
+      }
     }
   }
 }
