@@ -4,11 +4,11 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>SoundOne 听一 · 听一首，就听进去。</title>
-  <meta name="description" content="SoundOne 听一：为 iOS 26 打造的原生 SwiftUI 音乐播放器。逐字歌词、AutoMix 节拍衔接、Liquid Glass 界面。当前支持网易云音乐账号，开源（GPL-3.0）。" />
+  <meta name="description" content="SoundOne 听一：为 iOS 26 打造的原生 SwiftUI 音乐播放器。逐字歌词、AutoMix 节拍衔接、Liquid Glass 界面。支持网易云音乐与 QQ 音乐双平台搜索、选源和连续播放。开源（GPL-3.0）。" />
   <meta name="theme-color" content="#1c1419" />
   <meta name="color-scheme" content="dark" />
   <meta property="og:title" content="SoundOne 听一 · 听一首，就听进去。" />
-  <meta property="og:description" content="为 iOS 26 打造的原生音乐播放器。逐字歌词、AutoMix 节拍衔接、Liquid Glass 界面。" />
+  <meta property="og:description" content="网易云音乐和 QQ 音乐，一次搜索，同一条播放队列。支持逐字歌词与 AutoMix 智能衔接。" />
   <meta property="og:image" content="assets/img/icon.png" />
   <link rel="icon" href="assets/img/icon.png" />
   <link rel="apple-touch-icon" href="assets/img/icon.png" />
@@ -50,7 +50,7 @@
       <div class="hero__copy">
         <p class="eyebrow">原生 iOS 音乐播放器 · iOS 26+</p>
         <h1 class="hero__title" data-sweep aria-label="听一首，就听进去。">听一首，<br />就听进去。</h1>
-        <p class="hero__lede">看歌词随人声逐字亮起，<br class="br-wide" />让 AutoMix 把下一首歌接进来。</p>
+        <p class="hero__lede">一次搜索，找到两个平台的歌。<br class="br-wide" />让 AutoMix 把下一首自然接进来。</p>
       </div>
 
       <div class="hero__stage">
@@ -107,7 +107,7 @@
           <a class="btn btn--primary" href="https://github.com/DaMingD/SoundOne" rel="noopener">在 GitHub 查看源码</a>
           <a class="btn btn--ghost" href="#get">获取与更新</a>
         </div>
-        <p class="fineprint">支持网易云音乐账号 · 暂未开放 IPA 下载</p>
+        <p class="fineprint">网易云音乐 + QQ 音乐 · 暂未开放 IPA 下载</p>
       </div>
     </section>
 
@@ -207,10 +207,10 @@
 
         <ol class="staff">
           <li><span class="staff__k">置顶</span><span class="staff__v">歌单、专辑、艺人都能置顶，并自定义排序</span></li>
-          <li><span class="staff__k">聚合</span><span class="staff__v">汇总最近添加，全部歌曲去重合并，资料库内可深度搜索</span></li>
-          <li><span class="staff__k">队列</span><span class="staff__v">搜索中多选，批量接下来播放、移到末尾、下载或加入歌单</span></li>
+          <li><span class="staff__k">搜索</span><span class="staff__v">综合搜索合并两边匹配的录音，点歌曲右侧可切换音源</span></li>
+          <li><span class="staff__k">队列</span><span class="staff__v">把网易云音乐和 QQ 音乐的歌放进同一队列，跨平台连续播放</span></li>
           <li><span class="staff__k">撤销</span><span class="staff__v">移除、排序、清空都能一键撤销，当前播放进度不变</span></li>
-          <li><span class="staff__k">下载</span><span class="staff__v">重启后保留下载队列，断网自动等待、恢复续传</span></li>
+          <li><span class="staff__k">下载</span><span class="staff__v">下载按平台和账号分开管理。QQ 音乐仅支持免费且允许下载的音质</span></li>
         </ol>
 
         <figure class="lib__shot lib__shot--right">
@@ -269,8 +269,8 @@ open MusicStudio.xcodeproj</code></pre>
       </div>
 
       <div class="platforms">
-        <p><span class="dot dot--on" aria-hidden="true"></span>支持使用网易云音乐账号登录</p>
-        <p><span class="dot" aria-hidden="true"></span>QQ 音乐与跨平台资料库仍在规划中</p>
+        <p><span class="dot dot--on" aria-hidden="true"></span>支持网易云音乐账号登录</p>
+        <p><span class="dot dot--on" aria-hidden="true"></span>QQ 音乐支持微信或手机 QQ 扫码登录</p>
       </div>
     </section>
   </main>
