@@ -15,7 +15,7 @@ struct StorageView: View {
   @State private var clearing = false
   @Environment(\.accessibilityReduceMotion) private var reduce
   private var total: Int { amounts.reduce(0, +) }
-  private var owner: String { DownloadCenter.shared.owner }
+  private var owner: [String] { DownloadCenter.owners }
   private var clearable: [StoragePart] { [.audio, .lyrics, .covers] }
   private func removable(_ part: StoragePart?) -> Int {
     if let part { return amounts[part.id] }
@@ -30,7 +30,12 @@ struct StorageView: View {
   private func refresh() async {
     let account = owner
     let cache = ListeningCache.shared
-    let (audio, lyrics) = await cache.usage(account)
+    var audio = 0, lyrics = 0
+    for name in account {
+      let usage = await cache.usage(name)
+      audio += usage.0
+      lyrics += usage.1
+    }
     let info = OnlineCatalog.shared.infoBytes
     let (covers, free) = await Task.detached(priority: .utility) {
       let free = try? URL.documentsDirectory.resourceValues(forKeys: [.volumeAvailableCapacityKey])
@@ -38,7 +43,7 @@ struct StorageView: View {
       return (OnlineCatalog.coverBytes(), free)
     }.value
     guard !Task.isCancelled, account == owner else { return }
-    let values = [covers, info, DownloadCenter.shared.totalBytes, audio, lyrics]
+    let values = [covers, info, DownloadCenter.bytesUsed, audio, lyrics]
     if let selected, values[selected.id] == 0 { self.selected = nil }
     amounts = values
     available = free
@@ -93,7 +98,7 @@ struct StorageView: View {
       }
       Section {
         Toggle("播放时自动缓存", isOn: $audioEnabled)
-        Picker("播放缓存上限", selection: $limit) {
+        Picker("每个账号的播放缓存上限", selection: $limit) {
           ForEach([250, 500, 1000, 2000, 5000, 10000], id: \.self) { mb in
             Text(size(mb * 1_000_000)).tag(mb)
           }
@@ -121,16 +126,16 @@ struct StorageView: View {
           confirm = true
         }.disabled(clearing || removable(nil) == 0)
       } header: { Text("空间管理") } footer: {
-        Text("清理会移除当前账号的播放、歌词缓存或设备共享的封面缓存。已下载歌曲、歌曲信息、歌单和播放记录都会保留。")
+        Text("清理会移除两个平台当前账号的播放、歌词缓存或设备共享的封面缓存。已下载歌曲、歌曲信息、歌单和播放记录都会保留。")
       }
     }
     .task(id: owner) { await refresh() }
     .onChange(of: owner) { confirm = false; target = nil; selected = nil }
-    .onChange(of: DownloadCenter.shared.totalBytes) { _, bytes in
+    .onChange(of: DownloadCenter.bytesUsed) { _, bytes in
       amounts[StoragePart.downloads.id] = bytes
     }
     .refreshable { await refresh() }
-    .onChange(of: limit) { Task { await ListeningCache.shared.trim(owner, limit: limit * 1_000_000); await refresh() } }
+    .onChange(of: limit) { Task { for name in owner { await ListeningCache.shared.trim(name, limit: limit * 1_000_000) }; await refresh() } }
     .navigationTitle("下载与缓存").navigationBarTitleDisplayMode(.inline)
     .confirmationDialog("清理" + (target?.label ?? "全部缓存") + "？", isPresented: $confirm, titleVisibility: .visible) {
       Button("清理 " + size(removable(target)), role: .destructive) {
@@ -139,10 +144,10 @@ struct StorageView: View {
         clearing = true
         Task {
           var ok = true
-          if part == nil || part == .audio { ok = await ListeningCache.shared.clear(account, .audio) }
+          if part == nil || part == .audio { for name in account { ok = await ListeningCache.shared.clear(name, .audio) && ok } }
           if part == nil || part == .lyrics {
             player.clearLyricMemory()
-            ok = await ListeningCache.shared.clear(account, .lyrics) && ok
+            for name in account { ok = await ListeningCache.shared.clear(name, .lyrics) && ok }
           }
           if part == nil || part == .covers {
             let cleared = await Task.detached(priority: .utility) { OnlineCatalog.clearCovers() }.value

@@ -548,7 +548,7 @@ extension CloudService: LibraryFeeds {
 
   /// Likes or unlikes on NetEase, updating the list right away and rolling back on failure.
   func setLiked(_ song: Song, _ like: Bool) async -> Bool {
-    guard let track = song.remote else { return false }
+    guard song.platform == .cloud, let track = song.remote else { return false }
     let token = restoreRevision
     let generation = (likeGeneration[song.id] ?? 0) + 1
     likeGeneration[song.id] = generation
@@ -697,13 +697,15 @@ extension CloudConnection {
   }
 
   func addSongs(_ songs: [Song], to listID: Int64) async throws {
-    let ids = songs.compactMap { $0.remote.flatMap { Int64($0.id.rawID) } }
+    let ids = songs.compactMap { $0.remote?.id.netEaseNumber }
+    guard ids.count == songs.count else { throw ServiceError.wrongSource }
     try await service.editTracks(.add, playlist: listID, ids: ids)
     bumpCount(listID, by: ids.count)
   }
 
   func removeSongs(_ songs: [Song], from listID: Int64) async throws {
-    let ids = songs.compactMap { $0.remote.flatMap { Int64($0.id.rawID) } }
+    let ids = songs.compactMap { $0.remote?.id.netEaseNumber }
+    guard ids.count == songs.count else { throw ServiceError.wrongSource }
     try await service.editTracks(.del, playlist: listID, ids: ids)
     bumpCount(listID, by: -ids.count)
   }

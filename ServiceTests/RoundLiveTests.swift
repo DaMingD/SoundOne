@@ -1,3 +1,5 @@
+import UIKit
+import WebKit
 import AVFoundation
 import XCTest
 
@@ -5,7 +7,7 @@ import XCTest
 
 private typealias MusicTrack = MusicStudio.MusicTrack
 
-/// Read-only live checks against public NetEase routes. They never sign in or write.
+/// Read-only live checks against public music catalogs. They never sign in or write.
 @MainActor final class RoundLiveTests: XCTestCase {
   func testChartDetailIsCompleteWithRanks() async throws {
     let service = CloudService()
@@ -352,5 +354,538 @@ extension RoundLiveTests {
       print("CONTINUED", song.title, progress)
       XCTAssertGreaterThan(progress, 3.4)
     }
+  }
+}
+
+extension RoundLiveTests {
+  func testQQPublicCatalog() async throws {
+    let catalog = QQCatalog()
+    for (title, artist) in [("七里香", "周杰伦"), ("十年", "陈奕迅"), ("海阔天空", "Beyond")] {
+      let matches = try await catalog.suggestions(title)
+      print("LIVE QQ", title, matches.count, matches.map(\.artist))
+      let hit = try XCTUnwrap(matches.first { $0.title == title && $0.artist.lowercased() == artist.lowercased() })
+      let router = TrackServices([CloudService(), catalog])
+      let detail = try await router.detail(hit.id)
+      print("LIVE QQ detail", detail.title, detail.artist, detail.album ?? "-", detail.durationMS ?? 0)
+      let lyrics = try await router.richLyrics(for: hit.id)
+      print("LIVE QQ timed lines", lyrics.lines.count)
+      XCTAssertGreaterThan(lyrics.lines.count, 5)
+      XCTAssertTrue(lyrics.lines.contains { $0.time > 0 })
+      XCTAssertEqual(detail.id, hit.id)
+      XCTAssertEqual(detail.title, title)
+      XCTAssertGreaterThan(detail.durationMS ?? 0, 0)
+    }
+  }
+}
+
+extension RoundLiveTests {
+  func testQQLoginChallenges() async throws {
+    for method in QQLoginMethod.allCases {
+      let service = QQAccountService()
+      let qr = try await service.challenge(method)
+      XCTAssertNotNil(UIImage(data: qr.image))
+      XCTAssertFalse(qr.identifier.isEmpty)
+      if method == .qq {
+        let status = try await service.poll(qr)
+        XCTAssertEqual(status, .waiting)
+      }
+    }
+  }
+}
+
+// Manual opt-in smoke test. Uses a separate Keychain service and removes it on exit.
+extension RoundLiveTests {
+  func testQQWebPrompt() async throws {
+    let parts = try XCTUnwrap(URLComponents(string: "https://graph.qq.com/oauth2.0/show"))
+    let page = try QQAccountService.consentURL(parts, state: UUID().uuidString)
+    let task = Task { try await QQConsentController.authorize(page, cookies: []) }
+    defer { task.cancel() }
+    var loaded = false
+    for _ in 0..<38 {
+      try await Task.sleep(for: .seconds(1))
+      var current = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        .first(where: { $0.activationState == .foregroundActive })?.keyWindow?.rootViewController
+      while let next = current?.presentedViewController { current = next }
+      guard let web = (current as? UINavigationController)?.topViewController?.viewIfLoaded as? WKWebView,
+            let url = web.url, QQConsentController.allowed(url) else { continue }
+      XCTAssertFalse(web.configuration.websiteDataStore.isPersistent)
+      if web.subviews.contains(where: { $0.accessibilityIdentifier == "qqConsentUnavailable" && !$0.isHidden }) {
+        break
+      }
+      if await QQConsentController.hasContent(web) {
+        loaded = true
+        break
+      }
+    }
+    task.cancel()
+    do {
+      _ = try await task.value
+      XCTFail("Unexpected callback without a login")
+    } catch is CancellationError {}
+    XCTAssertTrue(loaded, "QQ authorization page did not render")
+  }
+
+  // Explicitly requested only by the playback option in the local login tester.
+  private func verifyQQPlayback(_ accounts: MusicAccounts) async throws {
+    let catalog = QQCatalog(login: { accounts.qqSession })
+    let router = TrackServices([catalog])
+    var song: MusicTrack?
+    do {
+      let page = try await catalog.searchPage("七里香", offset: 0)
+      print("SO30 results", page.songs.count)
+      song = page.songs.first { $0.title == "七里香" && $0.artist.contains("周杰伦") }
+      XCTAssertNotNil(song)
+    } catch {
+      try Task.checkCancellation()
+      if let issue = error as? QQCatalog.Failure { print("SO30 search", issue) }
+      else { print("SO30 search failed", (error as NSError).code) }
+      XCTFail("QQ search incomplete")
+    }
+    if song == nil {
+      let hits = try await catalog.suggestions("七里香")
+      song = hits.first { $0.title == "七里香" && $0.artist.contains("周杰伦") }
+    }
+    let track = try XCTUnwrap(song)
+    do {
+      let lyrics = try await router.richLyrics(for: track.id)
+      print("SO30 lyrics", lyrics.lines.count)
+      XCTAssertTrue(lyrics.lines.contains { $0.time > 0 })
+    } catch {
+      try Task.checkCancellation()
+      print("SO30 lyrics failed", (error as NSError).code)
+      XCTFail("QQ lyrics incomplete")
+    }
+    for requested in ["standard", "exhigh", "lossless"] {
+      let resource = try await router.playback(for: track.id, levels: QualityPolicy.ladder(from: requested))
+      print("SO30 quality", requested, resource.level ?? "unknown")
+      let deck = StreamDeck(track: track) { _ in resource }
+      defer { deck.stop() }
+      deck.volume = 0
+      deck.play(from: 0)
+      let deadline = ContinuousClock.now.advanced(by: .seconds(25))
+      while deck.currentTime < 1 && deck.failure == nil && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      if deck.currentTime < 1 {
+        print("SO30 stream failed", deck.failureCode ?? 0)
+        throw ServiceError.unavailable
+      }
+      print("SO30 playing", resource.level ?? "unknown")
+      XCTAssertEqual(resource.level, requested)
+    }
+  }
+
+  func testQQInteractiveRestore() async throws {
+    let directory = URL.temporaryDirectory
+    let flag = directory.appendingPathComponent("soundone-login-test")
+    guard let mode = try? String(contentsOf: flag, encoding: .utf8), ["qq", "wx", "music", "compat", "wxplay", "wxlib", "wxmix"].contains(mode)
+    else { throw XCTSkip("Manual scan required") }
+    try FileManager.default.removeItem(at: flag)
+    let method: QQLoginMethod = mode.hasPrefix("wx") ? .wechat : .qq
+    let path = directory.appendingPathComponent("soundone-scan." + (method == .qq ? "png" : "jpg"))
+    let store = SessionStore(service: "dev.daming.MusicStudio.loginTest")
+    defer {
+      try? store.remove(.qq)
+      if FileManager.default.fileExists(atPath: path.path) { try? FileManager.default.removeItem(at: path) }
+    }
+    let service = QQAccountService(includeAppFriends: mode == "compat")
+    service.stage = { print("SO29", $0) }
+    func verifyLogin(_ session: Data) async throws {
+      print("SO29 exchanged")
+      let first = MusicAccounts(store: store)
+      try await first.connect(session, using: service)
+      let account = try XCTUnwrap(first.verified[.qq])
+      print("SO29 connected", account.membership ?? "no badge")
+      let fresh = MusicAccounts(store: store)
+      await fresh.restoreQQ()
+      XCTAssertTrue(fresh.verified[.qq]?.userID == account.userID)
+      if mode == "wxmix" {
+        do { try await verifyMixedPlayback(fresh) }
+        catch {
+          if let issue = error as? QQCatalog.Failure { print("SO33 catalog", issue) }
+          else { print("SO33 failed", (error as NSError).code) }
+          XCTFail("Mixed playback incomplete")
+        }
+      }
+      if mode == "wxlib" {
+        let catalog = QQCatalog(login: { fresh.qqSession })
+        let sections: [QQSection] = [.liked, .created, .saved, .albums, .singers, .daily, .guess]
+        for section in sections {
+          do {
+            let page = try await catalog.library(section)
+            print("SO31", section, page.items.count, page.tracks.count, page.next != nil)
+            if let item = page.items.first {
+              let detail = try await catalog.library(item.id)
+              print("SO31 detail", section, detail.tracks.count)
+            }
+          } catch {
+            if let issue = error as? QQCatalog.Failure { print("SO31", section, issue) }
+            else if let issue = error as? QQCatalog.LibraryIssue { print("SO31", section, issue) }
+            else { print("SO31", section, "error", (error as NSError).code) }
+            XCTFail("QQ library check failed")
+          }
+        }
+      }
+      if mode == "wxplay" {
+        do { try await verifyQQPlayback(fresh) }
+        catch {
+          if let issue = error as? QQCatalog.Failure { print("SO30 catalog", issue) }
+          else if let issue = error as? QQCatalog.PlaybackFailure { print("SO30 playback", issue) }
+          else { print("SO30 failed", (error as NSError).code) }
+          XCTFail("QQ playback verification incomplete")
+        }
+      }
+      try fresh.disconnect(.qq)
+      XCTAssertTrue(try store.read(.qq) == nil)
+      print("SO29 cleanup")
+    }
+    if mode == "music" {
+      let flow = QQMusicAppScan()
+      defer { flow.close() }
+      do {
+        let image = try await flow.start()
+        try image.write(to: path, options: .atomic)
+        print("SO29 waiting")
+        let session = try await flow.waitForLogin()
+        try FileManager.default.removeItem(at: path)
+        try await verifyLogin(session)
+      } catch {
+        print("SO29 music failure", (error as? QQMusicAppScan.Failure).map { String(describing: $0) } ?? String((error as NSError).code))
+        throw QQAccountService.Failure.exchange
+      }
+      return
+    }
+    service.presentConsent = { page, cookies in
+      print("SO29 webConsent")
+      return try await QQConsentController.authorize(page, cookies: cookies)
+    }
+    let code = try await service.challenge(method)
+    try code.image.write(to: path, options: .atomic)
+    print("SO29 waiting")
+    let deadline = ContinuousClock.now.advanced(by: .seconds(165))
+    while ContinuousClock.now < deadline {
+      switch try await service.poll(code) {
+      case .waiting: break
+      case .scanned: print("SO29 scanned")
+      case .authorized(let value):
+        try? FileManager.default.removeItem(at: path)
+        print("SO29 confirmed")
+        let session: Data
+        do {
+          session = try await service.exchange(value, method: method)
+        } catch {
+          if let failure = error as? QQAccountService.Failure { print("SO29 exchange", failure) }
+          else { print("SO29 exchange error", (error as NSError).code) }
+          throw error
+        }
+        try await verifyLogin(session)
+        return
+      }
+      try await Task.sleep(for: .seconds(2))
+    }
+    throw QQAccountService.Failure.expired
+  }
+}
+
+extension RoundLiveTests {
+  func testQQMusicAppEvents() throws {
+    let flow = QQMusicAppScan()
+    defer { flow.close() }
+    flow.id = "test"
+    let properties = flow.sized(flow.user("type", "scanned"))
+    let body = flow.string(flow.topic) + properties + [123, 125]
+    XCTAssertEqual(try flow.event(body).0, "scanned")
+    XCTAssertThrowsError(try flow.event(flow.string("other") + properties))
+    XCTAssertThrowsError(try flow.event(flow.string(flow.topic) + [128, 128, 128, 128]))
+    XCTAssertThrowsError(try flow.event(flow.string(flow.topic) + [1, 38]))
+  }
+
+  func testQQMusicAppChallenge() async throws {
+    let flow = QQMusicAppScan()
+    defer { flow.close() }
+    let image = try await flow.start()
+    XCTAssertNotNil(UIImage(data: image))
+  }
+}
+
+// Isolated live probe for the QR displayed by QQ Music, without web authorization.
+@MainActor private final class QQMusicAppScan {
+  let session = URLSession(configuration: .ephemeral)
+  var socket: URLSessionWebSocketTask?
+  var id = ""
+  var topic: String { "management.qrcode_login/" + id }
+  enum Failure: Error {
+    case qr, handshake, subscription, packet, expired, refused, login, invalidTopic, properties
+  }
+  func close() {
+    socket?.cancel(with: .normalClosure, reason: nil)
+    session.invalidateAndCancel()
+  }
+
+  func request(_ method: String, params: [String: Any]) async throws -> [String: Any] {
+    var req = URLRequest(url: URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg")!)
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    var comm: [String: Any] = ["ct": 23, "cv": 0, "format": "json", "uin": "0"]
+    if method == "Login" { comm["tmeLoginType"] = 6 }
+    let rpc: [String: Any] = [
+      "module": "music.login.LoginServer", "method": method, "param": params,
+    ]
+    req.httpBody = try JSONSerialization.data(withJSONObject: ["comm": comm, "req_0": rpc])
+    let (data, _) = try await session.data(for: req)
+    guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+      root["code"] as? Int == 0, let reply = root["req_0"] as? [String: Any],
+      reply["code"] as? Int == 0, let result = reply["data"] as? [String: Any]
+    else { throw method == "Login" ? Failure.login : Failure.qr }
+    return result
+  }
+
+  func start() async throws -> Data {
+    let result = try await request(
+      "CreateQRCode", params: ["tmeAppID": "qqmusic", "ct": 24, "cv": 4_747_474])
+    guard let key = result["qrcodeID"] as? String, !key.isEmpty, key.utf8.count < 256,
+      key.rangeOfCharacter(from: CharacterSet(charactersIn: "/+#")) == nil,
+      let raw = result["qrcode"] as? String, let base64 = raw.split(separator: ",").last,
+      let image = Data(base64Encoded: String(base64)), UIImage(data: image) != nil
+    else { throw Failure.qr }
+    id = key
+    print("SO29 QR ready")
+    var path = "/ws/handshake"
+    for _ in 0..<3 {
+      var req = URLRequest(url: URL(string: "wss://mu.y.qq.com" + path)!, timeoutInterval: 20)
+      req.setValue("mqtt", forHTTPHeaderField: "Sec-WebSocket-Protocol")
+      req.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+      req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+      let ws = session.webSocketTask(with: req)
+      socket = ws
+      ws.resume()
+      var properties = [UInt8(0x15)] + string("pass")
+      for (name, value) in [
+        ("tmeAppID", "qqmusic"), ("business", "management"), ("hashTag", id),
+        ("clientTag", "management.user"), ("userID", id),
+      ] {
+        properties += user(name, value)
+      }
+      let client =
+        String(Int64(Date.now.timeIntervalSince1970 * 1000)) + String(Int.random(in: 1000...9999))
+      let body = string("MQTT") + [5, 2, 0, 45] + sized(properties) + string(client)
+      try await ws.send(.data(Data([0x10] + sized(body))))
+      let ack = try await receive(0x20)
+      guard ack.count >= 3 else { throw Failure.handshake }
+      print("SO29 handshake", ack[1])
+      if ack[1] == 0 {
+        let props = user("authorization", "tmelogin") + user("pubsub", "unicast")
+        let sub: [UInt8] = [0, 1] + sized(props) + string(topic) + [0]
+        try await ws.send(.data(Data([0x82] + sized(sub))))
+        let reply = try await receive(0x90)
+        guard reply.starts(with: [0, 1]), reply.count >= 4, reply.last == 0 else {
+          throw Failure.subscription
+        }
+        print("SO29 subscribed")
+        return image
+      }
+      guard [156, 157].contains(ack[1]), let pos = ack.dropFirst(3).firstIndex(of: 28),
+        pos + 3 <= ack.count
+      else { throw Failure.handshake }
+      let end = pos + 3 + Int(ack[pos + 1]) * 256 + Int(ack[pos + 2])
+      guard end <= ack.count, let node = String(bytes: ack[pos + 3..<end], encoding: .utf8),
+        node.range(of: "^[a-zA-Z0-9.:-]+$", options: .regularExpression) != nil
+      else { throw Failure.handshake }
+      path = "/ws/handshake/" + node
+      ws.cancel(with: .normalClosure, reason: nil)
+    }
+    throw Failure.handshake
+  }
+
+  func string(_ text: String) -> [UInt8] {
+    let count = text.utf8.count
+    return [UInt8(count >> 8), UInt8(count & 255)] + text.utf8
+  }
+  func user(_ k: String, _ v: String) -> [UInt8] { [38] + string(k) + string(v) }
+  func sized(_ bytes: [UInt8]) -> [UInt8] {
+    var n = bytes.count
+    var result = [UInt8]()
+    repeat {
+      result.append(UInt8(n % 128) | (n >= 128 ? 128 : 0))
+      n /= 128
+    } while n > 0
+    return result + bytes
+  }
+  func receive(_ kind: UInt8) async throws -> [UInt8] {
+    guard let socket else { throw Failure.packet }
+    var data: Data
+    repeat {
+      guard case .data(let frame) = try await socket.receive() else { throw Failure.packet }
+      data = frame
+    } while data == Data([208, 0])
+    guard data.first == kind else { throw Failure.packet }
+    var count = 0
+    for i in 1..<min(data.count, 5) {
+      count |= Int(data[i] & 127) << (7 * (i - 1))
+      if data[i] < 128 {
+        guard data.count == i + 1 + count else { throw Failure.packet }
+        return Array(data.dropFirst(i + 1))
+      }
+    }
+    throw Failure.packet
+  }
+
+  // Parse MQTT 5 QoS 0 notifications only for the QR created by this test.
+  func event(_ bytes: [UInt8]) throws -> (String, Data) {
+    var i = 0
+    func field(_ end: Int) throws -> String {
+      guard i + 2 <= end else { throw Failure.packet }
+      let n = Int(bytes[i]) * 256 + Int(bytes[i + 1])
+      i += 2
+      guard i + n <= end, let s = String(bytes: bytes[i..<i + n], encoding: .utf8) else {
+        throw Failure.packet
+      }
+      i += n
+      return s
+    }
+    func number() throws -> Int {
+      var n = 0
+      for shift in [0, 7, 14, 21] {
+        guard i < bytes.count else { throw Failure.packet }
+        let b = bytes[i]
+        i += 1
+        n |= Int(b & 127) << shift
+        if b < 128 { return n }
+      }
+      throw Failure.packet
+    }
+    guard try field(bytes.count) == topic else { throw Failure.invalidTopic }
+    let length = try number()
+    let end = i + length
+    guard end <= bytes.count else { throw Failure.packet }
+    var kind: String?
+    while i < end {
+      let prop = bytes[i]
+      i += 1
+      switch prop {
+      case 38:
+        let name = try field(end)
+        let value = try field(end)
+        if name == "type" { kind = value }
+      case 1: i += 1
+      case 2: i += 4
+      case 3, 8, 9: _ = try field(end)
+      case 11: _ = try number()
+      default: throw Failure.properties
+      }
+    }
+    guard i == end, let kind else { throw Failure.properties }
+    return (kind, Data(bytes[end...]))
+  }
+
+  func waitForLogin() async throws -> Data {
+    guard let ws = socket else { throw Failure.handshake }
+    let watchdog = Task {
+      do {
+        for _ in 0..<5 {
+          try await Task.sleep(for: .seconds(25))
+          try await ws.send(.data(Data([192, 0])))
+        }
+        try await Task.sleep(for: .seconds(25))
+        ws.cancel(with: .normalClosure, reason: nil)
+      } catch {}
+    }
+    defer { watchdog.cancel() }
+    while !Task.isCancelled {
+      let (kind, body) = try event(await receive(0x30))
+      switch kind {
+      case "scanned": print("SO29 scanned")
+      case "canceled", "loginFailed": throw Failure.refused
+      case "timeout": throw Failure.expired
+      case "cookies":
+        print("SO29 confirmed")
+        guard let json = try JSONSerialization.jsonObject(with: body) as? [String: Any],
+          let values = json["cookies"] as? [String: [String: Any]],
+          let user = values["qqmusic_uin"]?["value"] as? String, let uid = Int64(user), uid > 0,
+          let token = values["qqmusic_key"]?["value"] as? String, !token.isEmpty
+        else { throw Failure.login }
+        let reply = try await request(
+          "Login", params: ["musicid": uid, "qrCodeID": id, "token": token])
+        let returned = (reply["musicid"] as? NSNumber)?.stringValue ?? reply["musicid"] as? String
+        guard returned == user, let key = reply["musickey"] as? String else { throw Failure.login }
+        let account = QQSession(method: .qq, user: user, key: key)
+        guard account.valid else { throw Failure.login }
+        return try JSONEncoder().encode(account)
+      default: continue
+      }
+    }
+    throw CancellationError()
+  }
+}
+
+extension RoundLiveTests {
+  func testUnifiedPublicSearch() async throws {
+    for title in ["七里香","十年","海阔天空"] {
+      let cloud = try await CloudService().combinedSearch(title)
+      let qq = try await QQCatalog().searchPage(title, offset:0)
+      let matches = UnifiedSearch.matches(cloud.songs + qq.songs, term:title)
+      print("SO32", title, cloud.songs.count, qq.songs.count, matches.filter { $0.alternate != nil }.count,
+            matches.prefix(4).map { $0.primary.title + " " + $0.primary.artist })
+      let ids = matches.flatMap { [$0.primary.id, $0.alternate?.id].compactMap { $0 } }
+      XCTAssertEqual(Set(ids), Set((cloud.songs + qq.songs).map(\.id)))
+      XCTAssertEqual(ids.count, Set(ids).count)
+      XCTAssertFalse(qq.songs.isEmpty)
+      XCTAssertFalse(cloud.songs.isEmpty)
+    }
+  }
+}
+
+extension RoundLiveTests {
+  private func verifyMixedPlayback(_ accounts: MusicAccounts) async throws {
+    let suite = "MixedPlayback." + UUID().uuidString
+    let prefs = try XCTUnwrap(UserDefaults(suiteName:suite))
+    defer { prefs.removePersistentDomain(forName:suite) }
+    let player = Player(prefs:prefs)
+    player.volume = 0
+    player.musicAccounts = accounts
+    player.setMode(.sequence)
+    let center = DownloadCenter.qq
+    guard center.owner == "guest" else { throw ServiceError.superseded }
+    center.use(account:try XCTUnwrap(accounts.qqSession?.user), offlineOnly:true)
+    defer {
+      player.pauseIfPlaying()
+      center.use(account:nil, offlineOnly:true)
+    }
+    let cloud = try await player.cloud.service.searchPage("Pianoboy", .songs, offset:0, limit:10).songs
+      .filter { $0.unplayable == nil }
+    let hits = try await player.qqCatalog.suggestions("七里香")
+    let hit = try XCTUnwrap(hits.first { $0.title == "七里香" && $0.artist.contains("周杰伦") })
+    let middle = try await player.qqCatalog.detail(hit.id)
+    guard cloud.count >= 2 else { throw ServiceError.unavailable }
+    let songs = OnlineCatalog.shared.songs(for:[cloud[0],middle,cloud[1]])
+    guard songs.count == 3 else { throw ServiceError.unavailable }
+    do {
+      let link = try await player.qqCatalog.download(middle.id, levels:["standard"])
+      print("SO33 download eligible", link.level ?? "-")
+    } catch DownloadIssue.restricted {
+      print("SO33 download restricted")
+    } catch {
+      print("SO33 download check error", (error as NSError).code)
+      XCTFail("Download eligibility check incomplete")
+    }
+    player.select(songs[0], in:songs)
+    for (index, song) in songs.enumerated() {
+      var mixed = false
+      let deadline = ContinuousClock.now.advanced(by:.seconds(45))
+      while ContinuousClock.now < deadline {
+        mixed = mixed || player.crossfading
+        if player.current == song && player.advancing && player.playbackTime > 1 && player.duration > 25 { break }
+        try await Task.sleep(for:.milliseconds(100))
+      }
+      guard player.current == song, player.advancing, player.playbackTime > 1, player.duration > 25 else {
+        print("SO33 did not advance", index, player.current.platform.rawValue)
+        throw ServiceError.unavailable
+      }
+      print("SO33 playing", index, song.platform.rawValue, player.streamMedia?.level ?? "-", "mixed", mixed,
+            "queue transfers", player.debugQueueTransfers)
+      if index < 2 { player.seek(player.duration - 15) }
+    }
+    let usage = await ListeningCache.shared.usage(center.cacheOwner)
+    print("SO33 QQ cache bytes",usage.audio)
   }
 }

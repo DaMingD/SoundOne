@@ -80,20 +80,24 @@ struct WelcomeView: View {
           Spacer(minLength: 20)
           Text("你的音乐，汇聚于此").font(.system(.largeTitle, weight: .bold)).minimumScaleFactor(0.72)
             .lineLimit(1)
-          Text("登录网易云音乐，同步歌单与收藏；\n也可以先以游客身份听听今天的推荐。").font(.body).multilineTextAlignment(.center)
+          Text("选择要连接的音乐账号，\n也可以先以游客身份听听今天的推荐。").font(.body).multilineTextAlignment(.center)
             .lineSpacing(4).padding(.top, 11)
           Spacer(minLength: 24)
-          CloudEntry().padding(14).background(
+          VStack(spacing: 12) {
+            CloudEntry()
+            Divider()
+            QQAccountEntry()
+          }.padding(14).background(
             Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 19)
           ).padding(.bottom, 14)
           Spacer(minLength: 20)
           Text(
             accounts.verified[.cloud] != nil
-              ? "已连接网易云音乐，资料库正在同步。" : "暂不登录也能听歌，稍后可在个人中心连接账号。"
+              ? "已连接网易云音乐，资料库正在同步。" : (accounts.verified[.qq] != nil ? "已连接 QQ 音乐" : "稍后也可在个人中心连接账号。")
           )
           .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
           .padding(.bottom, 16)
-          if accounts.verified[.cloud] != nil {
+          if !accounts.verified.isEmpty {
             Button(action: finish) {
               Text("继续").font(.headline).foregroundStyle(.white).frame(
                 maxWidth: .infinity, minHeight: 50

@@ -110,7 +110,8 @@ struct TransitionSettings: Equatable {
 
   /// Whether `next` continues `previous` on the same album, in order.
   static func continuesAlbum(_ previous: MusicTrack?, _ next: MusicTrack?) -> Bool {
-    guard let a = previous, let b = next, let album = a.albumID, album == b.albumID,
+    guard let a = previous, let b = next, a.id.platform == b.id.platform,
+      let album = a.albumID, album == b.albumID,
       let n = a.trackNumber, let m = b.trackNumber
     else { return false }
     let first = AlbumDisc.key(a.disc), second = AlbumDisc.key(b.disc)
@@ -207,7 +208,7 @@ private struct CurrentSource: View {
     } header: {
       Text("当前音源")
     } footer: {
-      Text("采样率、位深来自实际音频流；部分格式不提供位深。所有音质以网易云账号权益、歌曲资源和设备能力为准。")
+      Text("采样率、位深来自实际音频流；部分格式不提供位深。所有音质以平台账号权益、歌曲资源和设备能力为准。")
     }
   }
 }
@@ -218,7 +219,7 @@ private struct ManualQuality: View {
   var body: some View {
     if player.current.isOnline {
       Section {
-        ForEach(["standard", "exhigh", "lossless", "hires", "jymaster"], id: \.self) { level in
+        ForEach(player.current.platform == .qq ? ["standard", "exhigh", "lossless"] : ["standard", "exhigh", "lossless", "hires", "jymaster"], id: \.self) { level in
           Button {
             player.switchQuality(to: level)
           } label: {
@@ -236,7 +237,7 @@ private struct ManualQuality: View {
       } header: {
         Text("切换当前歌曲音质")
       } footer: {
-        Text("新音源准备好后从当前进度切换，勾选表示实际音质。实际音质以网易云返回为准，切换失败时保留原音源。")
+        Text("新音源准备好后从当前进度切换，勾选表示实际音质。实际音质以平台返回为准，切换失败时保留原音源。")
       }
     }
   }

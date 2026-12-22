@@ -9,12 +9,12 @@
 **基于 SwiftUI 与 Liquid Glass 打造的原生 iOS 音乐播放器**
 
 聚焦流畅的本地化播放引擎、AutoMix 智能节拍衔接、沉浸式逐字歌词与精细化缓存管理。<br/>
-当前已深度适配**网易云音乐**，后续规划扩展多平台统一音乐库体验。
+支持**网易云音乐与 QQ 音乐**双平台搜索、音源选择和跨平台连续播放。
 
 <p>
   <img src="https://img.shields.io/badge/Platform-iOS%2026%2B-000000?style=flat-square&logo=apple&logoColor=white" alt="Platform iOS 26+" />
   <img src="https://img.shields.io/badge/SwiftUI-Native-F05138?style=flat-square&logo=swift&logoColor=white" alt="SwiftUI" />
-  <img src="https://img.shields.io/badge/Version-0.1.16-FA2D48?style=flat-square" alt="Version 0.1.16" />
+  <img src="https://img.shields.io/badge/Version-0.2.0-FA2D48?style=flat-square" alt="Version 0.2.0" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square" alt="License GPL-3.0" /></a>
 </p>
 
@@ -62,6 +62,12 @@
 ---
 
 ## 核心特性
+
+### 双平台听歌
+- 在个人中心分别登录网易云音乐和 QQ 音乐。QQ 音乐支持微信或手机 QQ 扫码，会员权益以所选账号为准。
+- 「综合」同时查询两边的歌曲。匹配到相同录音时，可在歌曲右侧选择音源。未登录 QQ 音乐时，「播放全部」跳过需要登录的 QQ 曲目。
+- 在「资料库 → QQ 音乐资料库」查看喜欢的歌曲、歌单、专辑和关注的歌手。今日推荐由 SoundOne 根据「猜你喜欢」生成。
+- 两个平台的歌曲可以加入同一队列。QQ 音乐仅尝试保存确认允许免费下载的音质，在线可播放的歌曲可能无法下载。
 
 ### 播放引擎与音频衔接
 - **四种衔接模式**：支持关闭、无缝播放（Gapless）、自定义/自适应交叉渐变，以及 **AutoMix 智能衔接**。
@@ -156,6 +162,7 @@ SoundOne/
 │   ├── Home.swift / Discover.swift / Roam.swift # 主页、新发现、漫游
 │   ├── AlbumPage.swift / ArtistPage.swift / Comments.swift # 详情与评论
 │   ├── Profile.swift       # 个人中心、设置与公告版本检查
+│   ├── QQAccount.swift / QQCatalog.swift / QQLibrary.swift # QQ 音乐账号、曲库和资料库
 │   └── NetEase.swift / Cloud*.swift # 网易云音乐服务与账号会话
 ├── ServiceTests/           # 单元与集成回归测试（播放、缓存、队列、歌词等）
 ├── Tests/                  # UI 自动化测试
@@ -175,7 +182,8 @@ SoundOne/
 - [x] **硬件与系统集成**：锁屏 / 灵动岛同步、耳机线控、蓝牙 / AirPlay 独立歌词偏移校准
 - [ ] **轻量云端服务**：HTTPS 公网部署、应用内公告中心、版本检查与歌词校准同步
 - [ ] **音频增强与个性化**：多段均衡器（EQ）、定时关闭、自定义歌单封面上传
-- [ ] **多平台统一音乐库**：接入 QQ 音乐、跨平台统一搜索、智能合并与音源择优切换
+- [x] 支持 QQ 音乐、跨平台统一搜索与音源切换
+- [ ] 合并展示两个平台的个人歌单与收藏
 
 ---
 

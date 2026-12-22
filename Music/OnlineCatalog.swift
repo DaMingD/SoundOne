@@ -68,6 +68,7 @@ final class OnlineCatalog: @unchecked Sendable {
     clock += 1
     lastUse[slot] = clock
     let old = tracks[slot]
+    guard old == nil || old?.id == track.id else { return nil }
     // Keep known artwork, album and details when a lighter record (search hit) arrives later.
     if old == track { return slot }
     let merged = track.merged(over: old)
@@ -269,11 +270,11 @@ final class OnlineCatalog: @unchecked Sendable {
     if let hit = Self.cachedImage(id) { return hit }
     guard let item = track(id) else { return nil }
     let size = thumbnail ? 160 : 600
-    let local = await DownloadCenter.shared.coverURL(for: item.id)
+    let local = await DownloadCenter.center(item.id.platform).coverURL(for: item.id)
     guard !Task.isCancelled else { return nil }
     let image: UIImage
     if let local, let saved = Self.localCover(local, size: size) {
-      guard await DownloadCenter.shared.coverURL(for: item.id) == local else { return nil }
+      guard await DownloadCenter.center(item.id.platform).coverURL(for: item.id) == local else { return nil }
       image = saved
     } else if let base = item.artwork, let fetched = await Self.image(base, size: size) {
       image = fetched

@@ -74,9 +74,11 @@ struct SongRow: View {
   var rank: Int? = nil
   var rankChange: Int? = nil
   var detail: String? = nil
+  var loginAction: (() -> Void)? = nil
   var body: some View {
     let track = song.remote
     Button {
+      if let loginAction { loginAction(); return }
       if inQueue { player.jump(to: song) } else { player.select(song, in: queue, from: source) }
     } label: {
       HStack(spacing: 13) {
@@ -96,7 +98,7 @@ struct SongRow: View {
           }
         }.lineLimit(1)
         Spacer()
-        if player.favorites.contains(song.id) {
+        if player.isLiked(song) {
           Image(systemName: "heart.fill").foregroundStyle(.pink)
         }
         if player.current == song {

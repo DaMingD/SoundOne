@@ -51,6 +51,10 @@ struct MusicTrack: Identifiable, Hashable, Codable, Sendable {
   var genre: String? = nil
   var originCoverType: Int? = nil
   var originalSongID: Int64? = nil
+  var qqMediaMID: String? = nil
+  var qqSongID: Int? = nil
+  var qqType: Int? = nil
+  var qqSizes: [String:Int]? = nil
 }
 
 extension MusicTrack {
@@ -70,7 +74,7 @@ extension MusicTrack {
   }
   /// Keeps known details when a lighter record of the same song arrives later.
   func merged(over old: MusicTrack?) -> MusicTrack {
-    guard let old else { return self }
+    guard let old, old.id == id else { return self }
     var t = MusicTrack(
       id: id, title: title, artist: artist, album: album ?? old.album, artwork: artwork ?? old.artwork,
       durationMS: durationMS ?? old.durationMS, isrc: isrc ?? old.isrc)
@@ -88,6 +92,10 @@ extension MusicTrack {
     t.genre = genre ?? old.genre
     t.originCoverType = originCoverType ?? old.originCoverType
     t.originalSongID = originalSongID ?? old.originalSongID
+    t.qqMediaMID = qqMediaMID ?? old.qqMediaMID
+    t.qqSongID = qqSongID ?? old.qqSongID
+    t.qqType = qqType ?? old.qqType
+    t.qqSizes = qqSizes ?? (t.qqMediaMID == old.qqMediaMID ? old.qqSizes : nil)
     return t
   }
 }
@@ -136,4 +144,82 @@ enum ServiceError: Error, Equatable {
 
 extension Song {
   @MainActor var lyricLines: [String] { OnlineCatalog.shared.cachedLyrics(id) ?? [] }
+}
+
+extension TrackID {
+  /// Keep existing NetEase filenames. Encode opaque, case-sensitive MIDs for case-insensitive volumes.
+  var storageKey: String {
+    switch platform {
+    case .cloud: return rawID
+    case .qq: return "qq-" + rawID.utf8.map { String(format: "%02x", $0) }.joined()
+    }
+  }
+
+  var netEaseNumber: Int64? {
+    guard platform == .cloud, let n = Int64(rawID), n > 0 else { return nil }
+    return n
+  }
+
+  var shareURL: URL? {
+    switch platform {
+    case .cloud:
+      guard let n = netEaseNumber else { return nil }
+      return URL(string: "https://music.163.com/song?id=\(n)")
+    case .qq:
+      guard QQCatalog.valid(rawID) else { return nil }
+      return URL(string: "https://y.qq.com/n/ryqq/songDetail/\(rawID)")
+    }
+  }
+}
+
+/// Media operations are independent of account management and library mutations.
+@MainActor protocol TrackProvider {
+  var platform: MusicPlatform { get }
+  func detail(_ id: TrackID) async throws -> MusicTrack
+  func richLyrics(for id: TrackID) async throws -> RichLyrics
+  func playback(for id: TrackID, levels: [String]) async throws -> PlaybackResource
+}
+
+extension CloudService: TrackProvider {
+  func detail(_ id: TrackID) async throws -> MusicTrack {
+    guard let n = id.netEaseNumber else { throw ServiceError.wrongSource }
+    guard let track = try await songs([n]).first else { throw ServiceError.unavailable }
+    return track
+  }
+}
+
+extension QQCatalog: TrackProvider {
+  var platform: MusicPlatform { .qq }
+  func richLyrics(for id: TrackID) async throws -> RichLyrics { try await lyrics(id) }
+  func playback(for id: TrackID, levels: [String]) async throws -> PlaybackResource {
+    guard id.platform == .qq else { throw ServiceError.wrongSource }
+    return try await audio(id, levels: levels)
+  }
+}
+
+@MainActor struct TrackServices {
+  private let providers: [MusicPlatform: any TrackProvider]
+
+  init(_ services: [any TrackProvider]) {
+    providers = Dictionary(uniqueKeysWithValues: services.map { ($0.platform, $0) })
+  }
+
+  private func provider(_ id: TrackID) throws -> any TrackProvider {
+    guard let provider = providers[id.platform] else { throw ServiceError.unavailable }
+    return provider
+  }
+
+  func detail(_ id: TrackID) async throws -> MusicTrack {
+    let track = try await provider(id).detail(id)
+    guard track.id == id else { throw ServiceError.wrongSource }
+    return track
+  }
+
+  func richLyrics(for id: TrackID) async throws -> RichLyrics {
+    try await provider(id).richLyrics(for: id)
+  }
+
+  func playback(for id: TrackID, levels: [String]) async throws -> PlaybackResource {
+    try await provider(id).playback(for: id, levels: levels)
+  }
 }

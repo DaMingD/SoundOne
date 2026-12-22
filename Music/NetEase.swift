@@ -265,7 +265,7 @@ final class CloudRedirect: NSObject, URLSessionTaskDelegate {
   }
 
   func number(_ id: TrackID) throws -> String {
-    guard id.platform == .cloud, id.origin == .online, let n = Int64(id.rawID), n > 0
+    guard let n = id.netEaseNumber
     else { throw ServiceError.wrongSource }
     return String(n)
   }

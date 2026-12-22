@@ -236,23 +236,26 @@ enum LyricSettings {
   }
 }
 
-extension CloudService {
+extension TrackServices {
   func cachedLyrics(for id: TrackID, owner: String) async throws -> RichLyrics {
     let cache = ListeningCache.shared
     let version = await cache.version(owner, .lyrics)
     if ListeningCache.enabled(ListeningCache.lyricsKey),
-       let data = await cache.read(owner, .lyrics, key: id.rawID),
+       let data = await cache.read(owner, .lyrics, key: id.storageKey),
        let saved = try? JSONDecoder().decode(RichLyrics.self, from: data) {
       return saved
     }
     try Task.checkCancellation()
     let lyric = try await richLyrics(for: id)
     if !lyric.lines.isEmpty, let data = try? JSONEncoder().encode(lyric) {
-      await cache.store(data, owner, .lyrics, key: id.rawID, version: version)
+      await cache.store(data, owner, .lyrics, key: id.storageKey, version: version)
     }
     return lyric
   }
 
+}
+
+extension CloudService {
   /// Lyrics with word timing, translation, romaji and credits.
   func richLyrics(for id: TrackID) async throws -> RichLyrics {
     struct Reply: Decodable {
@@ -386,7 +389,7 @@ struct SongCredits: View {
     }.task(id: retry) {
       failure = nil
       guard let id = song.remote?.id else { credits = []; return }
-      if let local = DownloadCenter.shared.record(for: id)?.lyrics {
+      if let local = DownloadCenter.center(id.platform).record(for: id)?.lyrics {
         credits = local.credits
         return
       }
@@ -395,7 +398,7 @@ struct SongCredits: View {
         return
       }
       do {
-        let lyric = try await player.cloud.service.cachedLyrics(for: id, owner: DownloadCenter.shared.owner)
+        let lyric = try await player.trackServices.cachedLyrics(for: id, owner: DownloadCenter.center(id.platform).cacheOwner)
         try Task.checkCancellation()
         credits = lyric.credits
       } catch {

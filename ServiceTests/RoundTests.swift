@@ -2153,3 +2153,25 @@ extension RoundTests {
     XCTAssertTrue(state.songs.isEmpty)
   }
 }
+
+extension RoundTests {
+  func testPlatformDownloadsSurviveReloadAndIndependentRemoval() async throws {
+    let (center, dir, prefs, suite) = tempCenter()
+    defer { try? FileManager.default.removeItem(at: dir); prefs.removePersistentDomain(forName: suite) }
+    let cloud = track("9001")
+    let qq = MusicTrack(id: TrackID(platform: .qq, origin: .online, rawID: "9001"),
+                        title: "QQ", artist: "乙", album: nil, artwork: nil, durationMS: nil, isrc: nil)
+    let a = try center.adopt(try tempAudio(), track: cloud, resource: nil)
+    let b = try center.adopt(try tempAudio(), track: qq, resource: nil)
+    await center.flushIndex()
+    XCTAssertEqual(a.file, "9001.mp3")
+    XCTAssertNotEqual(a.file, b.file)
+    let restored = DownloadCenter(base: dir, prefs: prefs)
+    XCTAssertEqual(restored.record(for: cloud.id)?.track, cloud)
+    XCTAssertEqual(restored.record(for: qq.id)?.track, qq)
+    XCTAssertEqual(restored.delete([b.id]), 0)
+    await restored.flushIndex()
+    XCTAssertNotNil(restored.localResource(for: cloud.id))
+    XCTAssertNil(restored.localResource(for: qq.id))
+  }
+}

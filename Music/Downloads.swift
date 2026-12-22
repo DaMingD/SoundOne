@@ -11,7 +11,7 @@ struct DownloadRecord: Codable, Identifiable, Equatable, Sendable {
   let format: String?
   let size: Int
   let date: Date
-  var id: String { track.id.rawID }
+  var id: String { track.id.storageKey }
 }
 
 struct DownloadJob: Identifiable, Equatable, Sendable {
@@ -27,7 +27,7 @@ struct DownloadJob: Identifiable, Equatable, Sendable {
   let track: MusicTrack
   var state: State
   var resumeData: Data?
-  var id: String { track.id.rawID }
+  var id: String { track.id.storageKey }
 }
 
 /// Persist intent only. Temporary URLs and URLSession resume blobs stay in memory.
@@ -95,6 +95,17 @@ private final class DownloadTransport: NSObject, URLSessionDownloadDelegate, @un
     center.offlineOnly = true
     return center
   }()
+  static let qq = DownloadCenter(base: URL.applicationSupportDirectory.appendingPathComponent("QQDownloads"))
+  static func center(_ platform: MusicPlatform) -> DownloadCenter { platform == .qq ? qq : shared }
+  static var currentRecords: [DownloadRecord] { shared.records + qq.records }
+  static var bytesUsed: Int { shared.totalBytes + qq.totalBytes }
+  static var owners: [String] { [shared.owner, qq.cacheOwner] }
+  var cacheOwner: String { self === Self.qq ? "qq." + owner : owner }
+  static func pumpAll() {
+    shared.pump()
+    if qq.owner != "guest" { qq.pump() }
+  }
+
   static let wifiOnlyKey = "download.wifiOnly"
   static let autoLikedKey = "download.autoLiked"
 
@@ -229,10 +240,10 @@ private final class DownloadTransport: NSObject, URLSessionDownloadDelegate, @un
 
   func record(for id: TrackID) -> DownloadRecord? {
     let items = records
-    return recordIndex[id.rawID].map { items[$0] }
+    return recordIndex[id.storageKey].map { items[$0] }
   }
   func isDownloaded(_ song: Song) -> Bool { song.remote.map { record(for: $0.id) != nil } ?? false }
-  func job(for song: Song) -> DownloadJob? { song.remote.flatMap { t in jobs.first { $0.id == t.id.rawID } } }
+  func job(for song: Song) -> DownloadJob? { song.remote.flatMap { t in jobs.first { $0.id == t.id.storageKey } } }
 
   /// The downloaded file for a song of the current account, ready to play offline.
   private static func validFile(_ url: URL, size: Int) -> Bool {
@@ -264,7 +275,7 @@ private final class DownloadTransport: NSObject, URLSessionDownloadDelegate, @un
     var added = 0
     var seen = Set(jobs.map(\.id))
     for song in songs {
-      guard let track = song.remote, record(for: track.id) == nil, seen.insert(track.id.rawID).inserted
+      guard let track = song.remote, record(for: track.id) == nil, seen.insert(track.id.storageKey).inserted
       else { continue }
       if track.unplayable != nil {
         jobs.append(DownloadJob(track: track, state: .failed(track.unplayable ?? "暂时无法播放")))
@@ -379,7 +390,7 @@ private final class DownloadTransport: NSObject, URLSessionDownloadDelegate, @un
       throw DownloadIssue.incomplete
     }
     let ext = resource?.format?.lowercased() == "flac" ? "flac" : (resource?.url.pathExtension.isEmpty == false ? resource!.url.pathExtension : "mp3")
-    let name = track.id.rawID + "." + ext
+    let name = track.id.storageKey + "." + ext
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     let target = folder.appendingPathComponent(name)
     if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
@@ -518,9 +529,10 @@ private final class DownloadTransport: NSObject, URLSessionDownloadDelegate, @un
 }
 
 enum DownloadIssue: Error {
-  case previewOnly, alreadySaved, incomplete
+  case previewOnly, alreadySaved, incomplete, restricted
   var text: String {
     switch self {
+    case .restricted: "未确认 QQ 音乐下载权限，请在线收听"
     case .previewOnly: "只能获取试听片段（需要会员或购买），未下载"
     case .alreadySaved: "已下载"
     case .incomplete: "下载文件不完整，请重试"
@@ -535,15 +547,22 @@ struct DownloadMenuItem: View {
   let songs: [Song]
   var compact = false
   @Environment(Player.self) private var player
-  private var center: DownloadCenter { .shared }
   var body: some View {
-    let online = songs.filter { $0.remote != nil }
+    ForEach(MusicPlatform.allCases) { platform in
+      let online = songs.filter { $0.platform == platform && $0.remote != nil }
+      if !online.isEmpty && (platform == .cloud || DownloadCenter.qq.owner != "guest") {
+        action(online, center:DownloadCenter.center(platform), mixed:online.count != songs.count)
+      }
+    }
+  }
+  @ViewBuilder private func action(_ online: [Song], center: DownloadCenter, mixed: Bool) -> some View {
     let missing = online.filter { !center.isDownloaded($0) }
     if !online.isEmpty {
       if missing.isEmpty {
         Label(online.count == 1 ? "已下载" : "已全部下载", systemImage: "arrow.down.circle.fill")
       } else {
-        Button(online.count == 1 ? "下载" : "下载 \(missing.count) 首", systemImage: "arrow.down.circle") {
+        let prefix = mixed ? online[0].source + " · " : ""
+        Button(prefix + (online.count == 1 ? "下载" : "下载 \(missing.count) 首"), systemImage: "arrow.down.circle") {
           let added = center.enqueue(missing)
           if added == 0 { player.show("没有新增下载，请查看下载任务"); return }
           if center.offlineOnly || !NetworkMonitor.shared.connected { player.show("已加入下载队列，等待网络恢复"); return }
@@ -575,7 +594,8 @@ enum DownloadOrder: String, CaseIterable {
 
 struct DownloadsView: View {
   @Environment(Player.self) private var player
-  @State private var center = DownloadCenter.shared
+  @State private var platform = MusicPlatform.cloud
+  private var center: DownloadCenter { DownloadCenter.center(platform) }
   @State private var tab = 0
   @State private var query = ""
   @State private var editing = false
@@ -605,6 +625,11 @@ struct DownloadsView: View {
 
   var body: some View {
     List {
+      if DownloadCenter.qq.owner != "guest" {
+        Picker("音乐平台", selection:$platform) {
+          ForEach(MusicPlatform.allCases) { Text($0.displayName).tag($0) }
+        }.pickerStyle(.segmented).disabled(editing)
+      }
       if !NetworkMonitor.shared.connected || center.offlineOnly {
         Label("当前离线，可播放已下载的歌曲", systemImage: "wifi.slash").font(.footnote)
       }
@@ -627,17 +652,26 @@ struct DownloadsView: View {
       }
       if !editing {
         Section {
-          Toggle("仅在 Wi-Fi 下下载", isOn: $wifiOnly).onChange(of: wifiOnly) { center.pump() }
+          Toggle("仅在 Wi-Fi 下下载", isOn: $wifiOnly).onChange(of: wifiOnly) { DownloadCenter.pumpAll() }
           Toggle("自动下载喜欢的歌曲", isOn: $autoLiked)
           NavigationLink("下载音质") { PlaybackPreferences() }
         } footer: {
-          Text("下载按账号保存在本机。清理播放缓存不会删除下载。只能试听的歌曲不会下载。")
+          if platform == .qq {
+            Text("仅保存 QQ 音乐允许免费下载的音质。付费、试听或未确认下载权限的歌曲不下载。")
+          } else {
+            Text("下载按账号保存在本机。清理播放缓存不会删除下载。只能试听的歌曲不会下载。")
+          }
         }
       }
     }
     .environment(\.queueSource, "已下载")
     .navigationTitle("下载")
     .scrollDismissesKeyboard(.immediately)
+    .onChange(of: platform) { tab = 0; reset() }
+    .onChange(of: DownloadCenter.qq.owner) {
+      if DownloadCenter.qq.owner == "guest" { platform = .cloud }
+      reset()
+    }
     .onChange(of: tab) { reset() }
     .onChange(of: center.owner) { reset() }
     .onChange(of: query) { picked = [] }
@@ -723,7 +757,7 @@ private struct DownloadRows: View {
     Section {
       if !editing { PlayAllBar(songs: songs) }
       ForEach(songs) { song in
-        if let r = song.remote.flatMap({ DownloadCenter.shared.record(for: $0.id) }) {
+        if let r = song.remote.flatMap({ DownloadCenter.center($0.id.platform).record(for: $0.id) }) {
           let size = ByteCountFormatter.string(fromByteCount: Int64(r.size), countStyle: .file)
           if editing {
             Button {

@@ -145,10 +145,10 @@ struct MixPlan: Equatable {
     tries = 0
     nextTry = .now
   }
-  func request(_ media: PlaybackResource, track: String, duration: Double, tail: Bool) {
+  func request(_ media: PlaybackResource, track: String, duration: Double, tail: Bool, owner: String? = nil) {
     guard profile == nil, task == nil, tries < 3, ContinuousClock.now >= nextTry,
           duration.isFinite, duration >= 4, !media.isPreview else { return }
-    let loader = ListeningLoader(media, owner: DownloadCenter.shared.owner, track: track, cacheOnly: true)
+    let loader = ListeningLoader(media, owner: owner ?? DownloadCenter.shared.owner, track: track, cacheOnly: true)
     guard media.url.isFileURL || loader != nil else { tries = 3; return }
     let asset = loader?.asset ?? AVURLAsset(url: media.url)
     let length = min(duration, 12)

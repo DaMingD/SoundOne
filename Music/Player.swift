@@ -81,7 +81,7 @@ struct Song: Identifiable, Hashable {
     }
     played = [song.id] + played.filter { $0 != song.id }.prefix(Self.limit - 1)
     if let track = song.remote {
-      stats.play(id: track.id.rawID, title: song.title, artist: song.artist)
+      stats.play(id: track.id.storageKey, title: song.title, artist: song.artist)
       statsDirty = true
     }
   }
@@ -205,8 +205,56 @@ extension EnvironmentValues {
   /// Quality chosen by hand for the current song; cleared when the song changes.
   private(set) var manualLevel: String?
   /// Every audio link goes through here: merged, capped, cached per account, cooled down on refusal.
+  @ObservationIgnored weak var musicAccounts: MusicAccounts?
+  @ObservationIgnored private(set) lazy var qqCatalog = QQCatalog(login: { [weak self] in self?.musicAccounts?.qqSession })
+  @ObservationIgnored private(set) lazy var trackServices = TrackServices([cloud.service, qqCatalog])
+
+  private(set) var qqLibrary = QQLibraryState()
+
+  func sessionChanged(for platform: MusicPlatform) {
+    resolver.sessionChanged(for: platform)
+    guard platform == .qq else { return }
+    let qqUser = musicAccounts?.qqSession?.user
+    if current.platform == .qq { lyricTask?.cancel() }
+    for slot in richOrder where OnlineCatalog.shared.track(slot)?.id.platform == .qq {
+      richCache[slot] = nil
+    }
+    richOrder.removeAll { richCache[$0] == nil }
+    DownloadCenter.qq.use(account:qqUser, offlineOnly:qqUser == nil)
+    qqLibrary = QQLibraryState()
+    if musicAccounts?.qqSession?.encryptedUser != nil {
+      let state = qqLibrary
+      Task {
+        guard state === qqLibrary else { return }
+        _ = try? await state.load(.liked, offset:0, catalog:qqCatalog)
+        if state === qqLibrary && current.platform == .qq { remote.refresh(self) }
+      }
+    }
+    for entry in recent where entry.song.platform == .qq { entry.deck.stop() }
+    recent.removeAll { $0.song.platform == .qq }
+    scheduleEviction()
+    if nextDeck?.track.id.platform == .qq || current.platform == .qq {
+      deck?.cancelSuccessor()
+      finishTransition(promote: false)
+      nextDeck?.stop()
+      nextDeck = nil
+    }
+    if current.platform == .qq, deck != nil {
+      cancelQualityChange()
+      cancelRecovery()
+      deck?.stop()
+      deck = makeDeck(current)
+      loadLyrics(current)
+      manualLevel = nil
+      playing = false
+      buffering = false
+      streamMedia = nil
+      applyVolume()
+      remote.refresh(self)
+    }
+  }
   @ObservationIgnored private(set) lazy var resolver: PlaybackResolver = {
-    let service = cloud.service
+    let service = trackServices
     return PlaybackResolver { id, ladder in
       #if DEBUG
         if let debug = Player.debugResolver { return try await debug(id) }
@@ -220,10 +268,10 @@ extension EnvironmentValues {
     let deck = StreamDeck(track: track) { [weak self] id in
       // A download plays first, unless the listener asked for a different quality by hand
       // and the network is there to stream it.
-      if let local = DownloadCenter.shared.localResource(for: id),
+      if let local = DownloadCenter.center(id.platform).localResource(for: id),
         level == nil || local.level == level || !NetworkMonitor.shared.connected
       {
-        PlaybackDiagnostics.shared.record(song: id.rawID, stage: .resolve, .local, level: local.level)
+        PlaybackDiagnostics.shared.record(song: id.storageKey, stage: .resolve, .local, level: local.level)
         return local
       }
       let now = self?.current.remote?.id == id
@@ -253,12 +301,12 @@ extension EnvironmentValues {
   }
   /// Search hits can arrive without a cover. Fetch details once so artwork follows.
   private func fillDetails(_ song: Song) {
-    guard let track = song.remote, track.artwork == nil || track.albumID == nil else { return }
-    let service = cloud.service
+    guard let track = song.remote, track.artwork == nil || (track.id.platform == .cloud && track.albumID == nil) else { return }
+    let service = trackServices
     let token = ownerRevision
     Task {
-      guard token == ownerRevision, let id = Int64(track.id.rawID),
-        let full = try? await service.songs([id]).first, token == ownerRevision else { return }
+      guard token == ownerRevision, let full = try? await service.detail(track.id),
+        !Task.isCancelled, token == ownerRevision else { return }
       _ = OnlineCatalog.shared.song(for: full)
       if self.current == song { self.remote.refresh(self, artwork: true) }
     }
@@ -310,19 +358,20 @@ extension EnvironmentValues {
     lyricsFailed = false
     if let rich = richCache[song.id] { return apply(rich) }
     // Saved with the download: lyrics work offline too.
-    if let id = song.remote?.id, let saved = DownloadCenter.shared.record(for: id)?.lyrics { return apply(saved) }
+    if let id = song.remote?.id, let saved = DownloadCenter.center(id.platform).record(for: id)?.lyrics { return apply(saved) }
     richLyrics = nil
     lyrics = song.lyricLines
     lyricTimes = song.isOnline ? OnlineCatalog.shared.cachedLyricTimes(song.id) : nil
     guard song.isOnline, let track = song.remote else { return }
-    let service = cloud.service
+    let service = trackServices
+    let fallback = cloud.service
     loadingLyrics = true
     lyricTask = Task { [weak self] in
       defer {
         if !Task.isCancelled, self?.current == song { self?.loadingLyrics = false }
       }
       do {
-        let rich = try await service.cachedLyrics(for: track.id, owner: DownloadCenter.shared.owner)
+        let rich = try await service.cachedLyrics(for: track.id, owner: DownloadCenter.center(track.id.platform).cacheOwner)
         guard !Task.isCancelled, let self else { return }
         self.richCache[song.id] = rich
         self.richOrder.append(song.id)
@@ -332,7 +381,8 @@ extension EnvironmentValues {
         // Fall back to the plain lyric route; report only if that fails too.
         guard !Task.isCancelled, OnlineCatalog.shared.cachedLyrics(song.id) == nil else { return }
         do {
-          let lines = try await service.lyrics(for: track.id)
+          guard track.id.platform == .cloud else { throw ServiceError.unavailable }
+          let lines = try await fallback.lyrics(for: track.id)
           guard !Task.isCancelled else { return }
           OnlineCatalog.shared.store(rawLyrics: lines, for: song.id)
           if let self, self.current == song {
@@ -564,7 +614,11 @@ extension EnvironmentValues {
       if oldValue.contains(current.id) != favorites.contains(current.id) { remote.refresh(self) }
     }
   }
-  var favorite: Bool { favorites.contains(current.id) }
+  var favorite: Bool { isLiked(current) }
+  func isLiked(_ song: Song) -> Bool {
+    if song.platform == .qq { return song.remote.map { qqLibrary.liked.contains($0.id) } ?? false }
+    return favorites.contains(song.id)
+  }
   var problem: String?
 
   init(prefs: UserDefaults = .musicPreferences) {
@@ -602,22 +656,26 @@ extension EnvironmentValues {
       if let undo = self.queueUndo { keep.formUnion(undo.snapshot.ids) }
       keep.formUnion(self.cloud.liked.map(\.id))
       keep.formUnion(self.cloud.daily.map(\.id))
-      for r in DownloadCenter.shared.records {
+      for r in DownloadCenter.currentRecords {
         if let slot = OnlineCatalog.shared.slot(of: r.track.id) { keep.insert(slot) }
       }
       return keep
     }
     NetworkMonitor.shared.onCostChange = { [weak self] in
       if NetworkMonitor.shared.connected { self?.networkPolicyChanged(.current) }
-      DownloadCenter.shared.pump()
+      DownloadCenter.pumpAll()
     }
     NetworkMonitor.shared.onRestore = { [weak self] in
       self?.pathRestored()
       self?.cloud.pathRestored()
-      DownloadCenter.shared.pump()
+      if let accounts = self?.musicAccounts, accounts.qqSession == nil, accounts.savedQQOwner() != nil {
+        Task { await accounts.restoreQQ() }
+      }
+      DownloadCenter.pumpAll()
     }
-    let service = cloud.service
+    let service = trackServices
     DownloadCenter.shared.resolve = { [weak self] id in
+      guard id.platform == .cloud else { throw ServiceError.unavailable }
       let choice = UserDefaults.musicPreferences.string(forKey: "quality.download") ?? "lossless"
       guard let self, let slot = OnlineCatalog.shared.slot(of: id), let track = OnlineCatalog.shared.track(slot)
       else { return try await service.playback(for: id, levels: QualityPolicy.ladder(from: choice)) }
@@ -625,6 +683,12 @@ extension EnvironmentValues {
       return try await self.resolver.resolve(track, levels: QualityPolicy.ladder(from: choice), priority: .prefetch)
     }
     DownloadCenter.shared.lyrics = { id in try await service.richLyrics(for: id) }
+    DownloadCenter.qq.lyrics = DownloadCenter.shared.lyrics
+    DownloadCenter.qq.resolve = { [weak self] id in
+      guard let self, self.musicAccounts?.qqSession != nil else { throw ServiceError.invalidSession }
+      let choice = UserDefaults.musicPreferences.string(forKey:"quality.download") ?? "lossless"
+      return try await self.qqCatalog.download(id, levels:QualityPolicy.ladder(from:choice))
+    }
   }
 
   private func restorePlayback(_ owner: String) {
@@ -1072,7 +1136,7 @@ extension EnvironmentValues {
 
   /// Starts roaming from a song: it plays first, then songs NetEase finds similar.
   func roamSimilar(to song: Song) {
-    guard let track = song.remote else { return }
+    guard song.platform == .cloud, let track = song.remote else { return }
     let service = cloud.service
     var seed = track.id
     startRoaming(song, in: [song]) {
@@ -1086,7 +1150,7 @@ extension EnvironmentValues {
 
   /// Heart mode starting from one song: it plays first, then songs like it from the liked list.
   func heartMode(from song: Song) {
-    guard let track = song.remote, let liked = cloud.lists.first(where: \.isLikedList)?.id else {
+    guard song.platform == .cloud, let track = song.remote, let liked = cloud.lists.first(where: \.isLikedList)?.id else {
       show("心动模式需要登录并同步「我喜欢的音乐」")
       return
     }
@@ -1182,7 +1246,7 @@ extension EnvironmentValues {
   /// The queue ran out: append songs like the last one and keep playing.
   private func continueWithSimilar() {
     let last = current
-    guard let id = last.remote?.id else { return finish() }
+    guard let id = last.remote?.id, id.platform == .cloud else { return finish() }
     let service = cloud.service
     buffering = true
     continuationTask = Task {
@@ -1315,9 +1379,9 @@ extension EnvironmentValues {
       return
     }
     guard let upcoming, upcoming != current, upcoming.isOnline else { return }
-    // While NetEase refuses link requests, do not even queue a prefetch.
-    if resolver.coolingDown {
-      guard let id = upcoming.remote?.id, DownloadCenter.shared.localResource(for: id) != nil else { return }
+    // A refusal only blocks prefetches from the same platform.
+    if resolver.coolingDown(for: upcoming.platform) {
+      guard let id = upcoming.remote?.id, DownloadCenter.center(id.platform).localResource(for: id) != nil else { return }
     }
     let policy = QualityPolicy.current
     guard let ready = makeDeck(upcoming) else { return }
@@ -1368,7 +1432,7 @@ extension EnvironmentValues {
       // No skipping and no retrying: every further song would hit the same refusal.
       show(message)
     case .login:
-      show("网易云登录已失效，请重新登录后再播放")
+      show(current.platform == .qq ? "请先登录 QQ 音乐后再播放" : "网易云登录已失效，请重新登录后再播放")
     default:
       show(message)
     }
@@ -1429,7 +1493,7 @@ extension EnvironmentValues {
     }
     cancelRecovery()
     discardFailedPrefetch()
-    guard !resolver.coolingDown else { return }
+    guard !resolver.coolingDown(for: current.platform) else { return }
     retriedAt = .now
     guard activateAudio() else { return }
     deck.reload(from: position)
@@ -1791,8 +1855,30 @@ extension EnvironmentValues {
 
   func like() { like(current) }
   func like(_ song: Song) {
+    if song.platform == .qq {
+      guard musicAccounts?.qqSession != nil, let track = song.remote else { show("请先登录 QQ 音乐"); return }
+      let state = qqLibrary
+      guard state.pending.insert(track.id).inserted else { return }
+      let desired = !state.liked.contains(track.id)
+      Task {
+        guard state === qqLibrary else { return }
+        defer { state.pending.remove(track.id) }
+        do {
+          try await qqCatalog.setFavorite(track, liked:desired)
+          guard state === qqLibrary else { return }
+          if desired { state.liked.insert(track.id) } else { state.liked.remove(track.id) }
+          state.revision += 1
+          if desired { DownloadCenter.qq.likedSong(song) }
+          remote.refresh(self)
+          show(desired ? "已收藏到 QQ 音乐" : "已取消 QQ 音乐收藏")
+        } catch {
+          if state === qqLibrary { show("QQ 音乐未确认操作，请刷新资料库后重试") }
+        }
+      }
+      return
+    }
     // A restored account shelf must not silently accept a guest-only edit.
-    if song.isOnline, cloud.account == nil,
+    if song.platform == .cloud, song.isOnline, cloud.account == nil,
        (cloud.likedLoaded || (DownloadCenter.shared.offlineOnly && DownloadCenter.shared.owner != "guest")) {
       show("网易云账号尚未恢复，请联网后再修改喜欢")
       return
@@ -1800,7 +1886,7 @@ extension EnvironmentValues {
     let liking = !favorites.contains(song.id)
     if liking { favorites.insert(song.id) } else { favorites.remove(song.id) }
     // Online songs are liked on the NetEase account itself.
-    guard song.isOnline, cloud.account != nil else { return }
+    guard song.platform == .cloud, song.isOnline, cloud.account != nil else { return }
     let token = ownerRevision
     Task {
       guard token == ownerRevision else { return }
@@ -1845,7 +1931,7 @@ extension EnvironmentValues {
     guard transition == nil else { return }
     let settings = TransitionSettings.current
     if settings.normalize, let media = currentDeck.resource, media.gain == nil {
-      currentDeck.intro.request(media, track: currentDeck.track.id.rawID, duration: duration, tail: false)
+      currentDeck.intro.request(media, track: currentDeck.track.id.storageKey, duration: duration, tail: false, owner:currentDeck.cacheOwner)
     }
     let target = loudness(currentDeck)
     if target != appliedLoudness {
@@ -1857,10 +1943,10 @@ extension EnvironmentValues {
     let mixing = settings.mode == .autoMix && !currentDeck.hasSuccessor
     if mixing || (settings.mode == .crossfade && settings.adaptive) { next.checkCachedIntro() }
     if (mixing || (settings.normalize && media.gain == nil)), next.isReady, let length = next.duration {
-      next.intro.request(media, track: next.track.id.rawID, duration: length, tail: false)
+      next.intro.request(media, track: next.track.id.storageKey, duration: length, tail: false, owner:next.cacheOwner)
     }
     if mixing, duration - position <= 17, let currentMedia = currentDeck.resource {
-      currentDeck.outro.request(currentMedia, track: currentDeck.track.id.rawID, duration: duration, tail: true)
+      currentDeck.outro.request(currentMedia, track: currentDeck.track.id.storageKey, duration: duration, tail: true, owner:currentDeck.cacheOwner)
     }
   }
 
@@ -1921,7 +2007,7 @@ extension EnvironmentValues {
     else { return }
     let remaining = duration - position
     guard remaining <= settings.seconds, remaining > 0.3 else { return }
-    let incomingLyrics = richCache[song.id] ?? DownloadCenter.shared.record(for: next.track.id)?.lyrics ?? next.cachedIntro
+    let incomingLyrics = richCache[song.id] ?? DownloadCenter.center(next.track.id.platform).record(for: next.track.id)?.lyrics ?? next.cachedIntro
     let incomingDuration = next.duration ?? next.track.durationMS.flatMap { $0 > 0 ? Double($0) / 1000 : nil }
     let automatic = settings.mode == .autoMix
     let firstLine = incomingLyrics?.lines.first

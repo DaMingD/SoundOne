@@ -11,11 +11,12 @@ import AVFoundation
   private(set) var cachedIntro: RichLyrics?
   func checkCachedIntro() {
     guard lyricProbe == nil, ListeningCache.enabled(ListeningCache.lyricsKey) else { return }
-    let owner = DownloadCenter.shared.owner
-    let key = track.id.rawID
+    let owner = cacheOwner
+    let platform = track.id.platform
+    let key = track.id.storageKey
     lyricProbe = Task { [weak self] in
       guard let data = await ListeningCache.shared.read(owner, .lyrics, key: key),
-            !Task.isCancelled, owner == DownloadCenter.shared.owner else { return }
+            !Task.isCancelled, owner == DownloadCenter.center(platform).cacheOwner else { return }
       self?.cachedIntro = try? JSONDecoder().decode(RichLyrics.self, from: data)
     }
   }
@@ -24,6 +25,7 @@ import AVFoundation
     lyricProbe = nil
     cachedIntro = nil
   }
+  let cacheOwner: String
   let track: MusicTrack
   private let resolveURL: (TrackID) async throws -> PlaybackResource
   private var player = AVPlayer()
@@ -85,6 +87,7 @@ import AVFoundation
 
   init(track: MusicTrack, resolve: @escaping (TrackID) async throws -> PlaybackResource) {
     self.track = track
+    cacheOwner = DownloadCenter.center(track.id.platform).cacheOwner
     resolveURL = resolve
     player.automaticallyWaitsToMinimizeStalling = true
   }
@@ -439,6 +442,13 @@ import AVFoundation
   }
 
   static func describe(_ error: Error) -> String {
+    if let problem = error as? QQCatalog.PlaybackFailure { return problem.message }
+    if let problem = error as? QQCatalog.Failure {
+      switch problem {
+      case .http(let code), .rejected(let code): return "QQ 音乐暂时无法播放（\(code)）。"
+      case .malformed: return "QQ 音乐未返回有效音源。"
+      }
+    }
     let (category, code) = PlaybackErrors.classify(error)
     if !(error is PlaybackIssue), [.login, .refused, .network].contains(category) || code == 403 {
       return PlaybackErrors.message(error)
@@ -554,7 +564,7 @@ import AVFoundation
   }
 
   private func makeItem(_ media: PlaybackResource) -> AVPlayerItem {
-    loader = nativeOnly ? nil : ListeningLoader(media, owner: DownloadCenter.shared.owner, track: track.id.rawID)
+    loader = nativeOnly ? nil : ListeningLoader(media, owner: cacheOwner, track: track.id.storageKey)
     let asset = loader?.asset ?? AVURLAsset(url: media.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: media.isLocal || media.url.isFileURL || media.format?.lowercased() == "flac"])
     let item = AVPlayerItem(asset: asset)
     item.preferredForwardBufferDuration = 20

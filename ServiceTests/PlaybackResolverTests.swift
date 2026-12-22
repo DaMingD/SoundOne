@@ -352,7 +352,8 @@ import XCTest
                           delay: Duration = .milliseconds(200),
                           fail: (@Sendable (String) -> Error?)? = nil) async throws {
     let prefs = UserDefaults.musicPreferences
-    let keys = ["playback.v1", "playMode", "transition.mode", "autoRecommend", "preload.next"]
+    let keys = ["playback.v1", "playMode", "transition.mode", "autoRecommend", "preload.next", "preload.cellular",
+                "quality.wifi", "quality.cellular", "quality.degrade", "quality.wifiOnlyHigh"]
     let saved = keys.map { prefs.object(forKey: $0) }
     defer {
       Player.debugResolver = nil
@@ -360,6 +361,13 @@ import XCTest
     }
     prefs.set(TransitionSettings.Mode.gapless.rawValue, forKey: "transition.mode")
     prefs.set(false, forKey: "autoRecommend")
+    // Local fixtures need deterministic preloading even when the host uses a hotspot.
+    prefs.set(true, forKey: "preload.cellular")
+    // The stub always supplies exhigh. Do not cache its reply under a metered-network default.
+    prefs.set("exhigh", forKey: "quality.wifi")
+    prefs.set("exhigh", forKey: "quality.cellular")
+    prefs.set(false, forKey: "quality.degrade")
+    prefs.set(false, forKey: "quality.wifiOnlyHigh")
     let file = try wav()
     let calls = Calls()
     Player.debugResolver = { id in
@@ -1592,7 +1600,9 @@ extension PlaybackResolverTests {
     return url
   }
 
-  func testAutoMixDeckHandoff() async throws {
+  func testAutoMixDeckHandoff() async throws { try await checkMixHandoff(.cloud) }
+  func testAutoMixAcrossPlatforms() async throws { try await checkMixHandoff(.qq) }
+  private func checkMixHandoff(_ platform: MusicPlatform) async throws {
     let a = try beatFile(4000), b = try beatFile(4080)
     defer { for url in [a,b] { try? FileManager.default.removeItem(at: url) } }
     try await withPlayer { player, _, _ in
@@ -1603,7 +1613,9 @@ extension PlaybackResolverTests {
       XCTAssertEqual(TransitionSettings.current.mode, .autoMix)
       prefs.set(3.0, forKey: "transition.seconds")
       prefs.set(true, forKey: "preload.next")
-      let songs = OnlineCatalog.shared.songs(for: [track("auto-a"), track("auto-b")])
+      let second = MusicTrack(id:.init(platform:platform, origin:.online, rawID:"auto-b"), title:"auto-b",
+                              artist:"a", album:nil, artwork:nil, durationMS:30000, isrc:nil)
+      let songs = OnlineCatalog.shared.songs(for: [track("auto-a"), second])
       Player.debugResolver = { id in
         PlaybackResource(url: id.rawID == "auto-a" ? a : b, quality: .high, expiresAt: nil, isPreview: false)
       }
@@ -2318,5 +2330,119 @@ extension PlaybackResolverTests {
     loader.cancel()
     do { _ = try await discarded.value; XCTFail("discarded deck requested bytes") } catch is CancellationError {}
     XCTAssertEqual(AudioRangeStub.calls, 1)
+  }
+}
+
+extension PlaybackResolverTests {
+  private func qqTrack(_ raw: String) -> MusicStudio.MusicTrack {
+    MusicTrack(id: TrackID(platform: .qq, origin: .online, rawID: raw), title: raw, artist: "b",
+               album: nil, artwork: nil, durationMS: 30_000, isrc: nil)
+  }
+
+  func testSameIDOnTwoPlatformsDoesNotMergeOrEvictOtherLink() async throws {
+    let cloud = track("42"), qq = qqTrack("42")
+    let server = Server()
+    server.reply = { id, _ in
+      var media = Server.ok(id, expires: .distantFuture)
+      media.level = id.platform.rawValue
+      return media
+    }
+    let (resolver, _) = make(server)
+    let first = Task { try await resolver.resolve(cloud, levels: ladder, priority: .prefetch) }
+    let second = try await resolver.resolve(qq, levels: ladder, priority: .current)
+    let result = try await first.value
+    XCTAssertEqual(result.level, "netease")
+    XCTAssertEqual(second.level, "qq")
+    XCTAssertEqual(resolver.cachedCount, 2)
+    resolver.invalidate(qq.id)
+    _ = try await resolver.resolve(cloud, levels: ladder, priority: .current)
+    XCTAssertEqual(server.calls.count, 2)
+    _ = try await resolver.resolve(qq, levels: ladder, priority: .current)
+    XCTAssertEqual(server.calls.count, 3)
+  }
+
+  func testRefusalIsScopedToIssuingPlatform() async throws {
+    let server = Server()
+    server.reply = { id, _ in
+      if id.platform == .cloud { throw LoginIssue.server(-460) }
+      return Server.ok(id)
+    }
+    let (resolver, _) = make(server)
+    do {
+      _ = try await resolver.resolve(track("42"), levels: ladder, priority: .current)
+      XCTFail("Expected refusal")
+    } catch LoginIssue.server(-460) {}
+    XCTAssertTrue(resolver.coolingDown(for: .cloud))
+    XCTAssertFalse(resolver.coolingDown(for: .qq))
+    _ = try await resolver.resolve(qqTrack("42"), levels: ladder, priority: .prefetch)
+    XCTAssertEqual(server.calls.count, 2)
+  }
+}
+
+extension PlaybackResolverTests {
+  func testSessionChangePreservesOtherPlatformAndCancelsOldFetch() async throws {
+    let server = Server()
+    server.reply = { id, _ in Server.ok(id, expires: .distantFuture) }
+    let (resolver, _) = make(server)
+    _ = try await resolver.resolve(track("42"), levels: ladder, priority: .current)
+    _ = try await resolver.resolve(qqTrack("42"), levels: ladder, priority: .current)
+    server.delay = .seconds(2)
+    let previous = Task { try await resolver.resolve(qqTrack("43"), levels: ladder, priority: .prefetch) }
+    await until(1) { server.calls.count == 3 }
+    resolver.sessionChanged(for: .qq)
+    do {
+      _ = try await previous.value
+      XCTFail("A stale session returned a link")
+    } catch is CancellationError {}
+    server.delay = .zero
+    XCTAssertEqual(resolver.cachedCount, 1)
+    _ = try await resolver.resolve(track("42"), levels: ladder, priority: .current)
+    XCTAssertEqual(server.calls.count, 3)
+    _ = try await resolver.resolve(qqTrack("42"), levels: ladder, priority: .current)
+    XCTAssertEqual(server.calls.count, 4)
+  }
+}
+
+extension PlaybackResolverTests {
+  func testMixedQueueTransfersBothWays() async throws {
+    try await withPlayer { player, songs, calls in
+      UserDefaults.musicPreferences.set(true, forKey:"preload.next")
+      let qq = MusicTrack(id:.init(platform:.qq,origin:.online,rawID:"971"),title:"QQ test",
+                          artist:"a",album:nil,artwork:nil,durationMS:30000,isrc:nil)
+      let middle = try XCTUnwrap(OnlineCatalog.shared.song(for:qq))
+      let queue = [songs[0], middle, songs[1]]
+      XCTAssertNotEqual(queue[0].id, middle.id)
+      player.select(queue[0], in:queue)
+      await until(5) { player.advancing }
+      for i in 1...2 {
+        player.seek(player.duration - 7)
+        await until(4) { player.debugQueued }
+        XCTAssertTrue(player.debugQueued)
+        player.seek(player.duration - 1.5)
+        await until(5) { player.current == queue[i] && player.advancing }
+        XCTAssertEqual(player.current,queue[i])
+        XCTAssertEqual(player.debugQueueTransfers,i)
+      }
+      XCTAssertEqual(calls.ids, ["971","971","972"])
+    }
+  }
+
+  func testQQSessionChangeUnqueuesOnlyQQ() async throws {
+    try await withPlayer { player, songs, _ in
+      UserDefaults.musicPreferences.set(true, forKey:"preload.next")
+      let track = MusicTrack(id:.init(platform:.qq,origin:.online,rawID:"X123"),title:"QQ",
+                             artist:"Test",album:nil,artwork:nil,durationMS:30000,isrc:nil)
+      let next = try XCTUnwrap(OnlineCatalog.shared.song(for:track))
+      player.select(songs[0],in:[songs[0],next])
+      await until(5) { player.advancing }
+      player.seek(player.duration - 10)
+      await until(4) { player.debugQueued }
+      XCTAssertTrue(player.debugQueued)
+      player.sessionChanged(for:.qq)
+      XCTAssertFalse(player.debugQueued)
+      XCTAssertEqual(player.current,songs[0])
+      XCTAssertTrue(player.playing)
+      XCTAssertNotEqual(DownloadCenter.qq.cacheOwner,DownloadCenter.shared.cacheOwner)
+    }
   }
 }

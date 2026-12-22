@@ -54,30 +54,32 @@ private struct SongActions: ViewModifier {
 
   @ViewBuilder private var menu: some View {
     let track = song.remote
-    let liked = player.favorites.contains(song.id)
+    let liked = player.isLiked(song)
     Section {
       Button(liked ? "取消喜欢" : "喜欢", systemImage: liked ? "heart.slash" : "heart") { player.like(song) }
-      if cloud.account != nil {
+      if song.platform == .cloud, cloud.account != nil {
         Button("添加到歌单", systemImage: "text.badge.plus") { sheet = .addToList }
       }
     }
     Section {
       Button("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward") { player.playNext(song) }
       Button("添加到队列末尾", systemImage: "text.line.last.and.arrowtriangle.forward") { player.enqueue([song]) }
-      Button("开启相似漫游", systemImage: "dot.radiowaves.left.and.right") { player.roamSimilar(to: song) }
+      if song.platform == .cloud {
+        Button("开启相似漫游", systemImage: "dot.radiowaves.left.and.right") { player.roamSimilar(to: song) }
+      }
       DownloadMenuItem(songs: [song])
-      if DownloadCenter.shared.isDownloaded(song), let id = track?.id.rawID {
+      if DownloadCenter.center(song.platform).isDownloaded(song), let id = track?.id.storageKey {
         Button("删除下载", systemImage: "trash", role: .destructive) {
-          if DownloadCenter.shared.delete([id]) > 0 { player.show("未能删除下载，请重试") }
+          if DownloadCenter.center(song.platform).delete([id]) > 0 { player.show("未能删除下载，请重试") }
         }
       }
-      if cloud.account != nil {
+      if song.platform == .cloud, cloud.account != nil {
         Button("从这首开启心动模式", systemImage: "heart.circle") { player.heartMode(from: song) }
       }
     }
     Section {
       Button(qualityTitle(track), systemImage: "waveform") { sheet = .quality }
-      Button("查看评论", systemImage: "text.bubble") { sheet = .comments }
+      if song.platform == .cloud { Button("查看评论", systemImage: "text.bubble") { sheet = .comments } }
       Button("歌曲信息", systemImage: "info.circle") { sheet = .info }
     }
     Section {
@@ -96,7 +98,7 @@ private struct SongActions: ViewModifier {
           sheet = .album(CloudAlbum(id: albumID, name: track?.album ?? "专辑", picUrl: nil))
         }
       }
-      if let raw = track?.id.rawID, let url = URL(string: "https://music.163.com/song?id=\(raw)") {
+      if let url = track?.id.shareURL {
         ShareLink(item: url, subject: Text(song.title), message: Text("\(song.title) - \(song.artist)")) {
           Label("分享歌曲", systemImage: "square.and.arrow.up")
         }

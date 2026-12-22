@@ -16,6 +16,7 @@ struct ProfileView: View {
         AccountHeader().listRowBackground(Color.clear)
         Section("音乐账号") {
           CloudEntry()
+          QQAccountEntry()
           if accounts.verified[.cloud] != nil {
             NavigationLink {
               AccountDetail()

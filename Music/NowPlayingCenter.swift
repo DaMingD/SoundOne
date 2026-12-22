@@ -106,6 +106,11 @@ import os
       if player.current.id != id { return .commandFailed }
     case .like(let desired):
       guard player.current.id == id else { return .commandFailed }
+      if player.current.platform == .qq {
+        guard player.musicAccounts?.qqSession != nil, player.current.remote != nil else { return .commandFailed }
+        if player.favorite != desired { player.like() }
+        return .success
+      }
       if player.favorite != desired { player.like() }
       guard player.favorite == desired else { return .commandFailed }
     case .repeatMode(let type):

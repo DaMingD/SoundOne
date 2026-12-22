@@ -426,8 +426,8 @@ struct AllLibrarySongs: View {
     }.navigationTitle("全部歌曲")
       .environment(\.queueSource, "全部歌曲")
       .searchable(text: $query, prompt: "搜索歌名、艺人或专辑")
-      .task(id: DownloadCenter.shared.completed.map(\.id)) {
-        downloads = OnlineCatalog.shared.songs(for: DownloadCenter.shared.completed.map(\.track))
+      .task(id: DownloadCenter.currentRecords.map(\.id)) {
+        downloads = OnlineCatalog.shared.songs(for: DownloadCenter.currentRecords.map(\.track))
       }.onDisappear { work?.cancel() }
   }
   private func start(_ selected: [ShelfItem]) {

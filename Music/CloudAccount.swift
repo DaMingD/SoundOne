@@ -173,11 +173,14 @@ struct VIPBadge: View {
 
 /// Nickname, avatar, level and membership, as reported by NetEase.
 struct AccountHeader: View {
+  @Environment(MusicAccounts.self) private var accounts
   @Environment(CloudConnection.self) private var cloud
   var body: some View {
     VStack(spacing: 7) {
-      AccountAvatar(side: 78)
-      Text(cloud.profile?.nickname ?? cloud.account?.nickname ?? "未登录").font(.title2.bold())
+      let qq = accounts.verified[.qq]
+      if cloud.account == nil, qq != nil { PlatformLogo(platform: .qq, side: 78) }
+      else { AccountAvatar(side: 78) }
+      Text(cloud.profile?.nickname ?? cloud.account?.nickname ?? qq?.nickname ?? "未登录").font(.title2.bold())
         .padding(.top, 4).accessibilityIdentifier("accountName")
       if cloud.account != nil {
         HStack(spacing: 6) {
@@ -190,6 +193,8 @@ struct AccountHeader: View {
         if cloud.pending.contains(.profile) && cloud.profile == nil {
           Text("正在同步账号资料…").font(.footnote).foregroundStyle(.secondary)
         }
+      } else if let qq {
+        Text(qq.membership ?? "已连接 QQ 音乐").font(.subheadline).foregroundStyle(.secondary)
       } else {
         Text(cloud.restoring ? "正在恢复登录…" : "登录后同步你的喜欢和歌单").font(.subheadline)
           .foregroundStyle(.secondary)

@@ -87,7 +87,7 @@ struct Library: View {
       cloud.ownLists.map(ShelfItem.list), downloads.map(ShelfItem.song)
     ])
     let ids = items.map(\.id)
-    let complete = downloads.count == DownloadCenter.shared.completed.count &&
+    let complete = downloads.count == DownloadCenter.currentRecords.count &&
       (cloud.account == nil || (cloud.listsLoaded && cloud.likedLoaded &&
        collections.loaded.isSuperset(of: [.album, .artist]) && collections.failed.isDisjoint(with: [.album, .artist])))
     let syncing = !cloud.pending.isEmpty || !collections.loading.isEmpty
@@ -107,6 +107,13 @@ struct Library: View {
             LibrarySearchResults(query: query, width: (w - 52) / 2, shelf: shelf, indexed: items.flatMap { shelf.indexed[$0.id] ?? [] }).id(DownloadCenter.shared.owner)
           } else {
             ShelfSection(shelf: shelf, items: items, pinned: true, width: w * 0.28)
+            NavigationLink { QQLibrary() } label: {
+              HStack {
+                Label("QQ 音乐资料库", systemImage:"music.note.house")
+                Spacer()
+                Image(systemName:"chevron.right").foregroundStyle(.secondary)
+              }.frame(minHeight:44).padding(.horizontal,20).contentShape(Rectangle())
+            }.accessibilityIdentifier("qqLibrary")
             rows
             ShelfSection(shelf: shelf, items: items, pinned: false, width: w * 0.3)
             if let account = cloud.account {
@@ -127,8 +134,8 @@ struct Library: View {
       }
         .scrollDismissesKeyboard(.immediately)
     }.buttonStyle(.plain).toolbar(.hidden, for: .navigationBar)
-      .task(id: DownloadCenter.shared.completed.map(\.id)) {
-        downloads = OnlineCatalog.shared.songs(for: DownloadCenter.shared.completed.sorted { $0.date > $1.date }.map(\.track))
+      .task(id: DownloadCenter.currentRecords.map(\.id)) {
+        downloads = OnlineCatalog.shared.songs(for: DownloadCenter.currentRecords.sorted { $0.date > $1.date }.map(\.track))
       }
       .onChange(of: ids + [complete ? "ready" : "sync", syncing ? "busy" : "idle"], initial: true) {
         guard DownloadCenter.shared.owner == shelf.owner,
@@ -171,7 +178,7 @@ struct Library: View {
     case .liked: player.likedSongs.count
     case .albums: cloud.collections.albums.count
     case .artists: cloud.collections.artists.count
-    case .downloads: DownloadCenter.shared.completed.count
+    case .downloads: DownloadCenter.currentRecords.count
     case .recent: player.activity.recentIDs.count
     case .queue: player.queue.count
     default: 0
@@ -368,8 +375,8 @@ private struct LibrarySearchResults: View {
         }.padding(.horizontal, 20)
       }
     }
-    .task(id: DownloadCenter.shared.completed.map(\.id)) {
-      downloaded = OnlineCatalog.shared.songs(for: DownloadCenter.shared.completed.map(\.track))
+    .task(id: DownloadCenter.currentRecords.map(\.id)) {
+      downloaded = OnlineCatalog.shared.songs(for: DownloadCenter.currentRecords.map(\.track))
     }
   }
 }

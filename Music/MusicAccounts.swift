@@ -11,7 +11,10 @@ struct MusicAccount: Equatable, Sendable {
   var avatar: URL? = nil
 }
 
-@MainActor protocol AuthorizedMusicService: MusicService {
+@MainActor protocol AuthorizedMusicService: MusicService, AccountVerifier {}
+
+@MainActor protocol AccountVerifier {
+  var platform: MusicPlatform { get }
   // Resolve identity using a candidate session before committing an account switch.
   func verify(session: Data) async throws -> MusicAccount
 }
@@ -62,6 +65,7 @@ struct SessionStore: Sendable {
   private let prefs: UserDefaults
   private let store: SessionStore
   private(set) var verified: [MusicPlatform: MusicAccount] = [:]
+  @ObservationIgnored var onSessionChange: ((MusicPlatform) -> Void)?
   private var revisions: [MusicPlatform: UUID] = [:]
   private var connecting: [MusicPlatform: UUID] = [:]
 
@@ -95,13 +99,42 @@ struct SessionStore: Sendable {
     prefs.dictionary(forKey: "home.binding.v1")?[digest] as? String
   }
 
+  @ObservationIgnored private(set) var qqSession: QQSession?
+  private(set) var restoringQQ = false
+  private(set) var qqIssue: String?
+
+  func restoreQQ(using candidate: (any AccountVerifier)? = nil) async {
+    let service = candidate ?? QQAccountService()
+    guard service.platform == .qq, !restoringQQ, connecting[.qq] == nil else { return }
+    restoringQQ = true
+    defer { restoringQQ = false }
+    do {
+      try await restore(using: service)
+      qqIssue = nil
+    } catch is CancellationError {
+    } catch ServiceError.superseded {
+    } catch ServiceError.invalidSession {
+      qqIssue = "登录已失效，请重新扫码"
+    } catch {
+      qqIssue = "未能恢复 QQ 音乐，请重试"
+    }
+  }
+
+  // The keychain record is written only after verification. Offline access never enables online requests.
+  func savedQQOwner() -> String? {
+    guard let data = try? store.read(.qq), let login = try? JSONDecoder().decode(QQSession.self, from:data),
+          login.valid else { return nil }
+    return login.user
+  }
+
   func savedCloudSession() throws -> Data? { try store.read(.cloud) }
 
-  func restore(using service: any AuthorizedMusicService) async throws {
+  func restore(using service: any AccountVerifier) async throws {
     let platform = service.platform
     guard connecting[platform] == nil else { throw ServiceError.superseded }
     guard let session = try store.read(platform) else {
-      verified[platform] = nil
+      if platform == .qq { qqSession = nil }
+      if verified.removeValue(forKey: platform) != nil { onSessionChange?(platform) }
       return
     }
     do {
@@ -113,7 +146,7 @@ struct SessionStore: Sendable {
     }
   }
 
-  func connect(_ session: Data, using service: any AuthorizedMusicService) async throws {
+  func connect(_ session: Data, using service: any AccountVerifier) async throws {
     let token = UUID()
     let platform = service.platform
     connecting[platform] = token
@@ -121,7 +154,7 @@ struct SessionStore: Sendable {
     try await validate(session, using: service, persist: true)
   }
 
-  private func validate(_ session: Data, using service: any AuthorizedMusicService, persist: Bool)
+  private func validate(_ session: Data, using service: any AccountVerifier, persist: Bool)
     async throws
   {
     guard !session.isEmpty else { throw ServiceError.invalidSession }
@@ -142,7 +175,13 @@ struct SessionStore: Sendable {
       throw ServiceError.invalidSession
     }
     if persist { try store.save(session, for: platform) }
+    if platform == .qq {
+      qqIssue = nil
+      let candidate = try? JSONDecoder().decode(QQSession.self, from: session)
+      qqSession = candidate?.valid == true && candidate?.user == account.userID ? candidate : nil
+    }
     verified[platform] = account
+    onSessionChange?(platform)
   }
 
   func disconnect(_ platform: MusicPlatform) throws {
@@ -152,6 +191,8 @@ struct SessionStore: Sendable {
       prefs.removeObject(forKey: "home.binding.v1")
       prefs.removeObject(forKey: "home.localOwner.v1")
     }
+    if platform == .qq { qqIssue = nil; qqSession = nil }
     verified[platform] = nil
+    onSessionChange?(platform)
   }
 }

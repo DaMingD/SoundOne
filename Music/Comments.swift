@@ -130,7 +130,7 @@ extension CloudService {
 struct SongComments: View {
   let song: Song
   var body: some View {
-    if let raw = song.remote?.id.rawID, let id = Int64(raw) {
+    if let id = song.remote?.id.netEaseNumber {
       CommentsView(thread: .song(id), song: song).id(id)
     } else {
       ContentUnavailableView("暂无评论", systemImage: "text.bubble")

@@ -23,9 +23,19 @@ struct PreviewApp: App {
       LaunchView().environment(player).environment(accounts).environment(player.cloud).tint(.pink)
         .defaultAppStorage(.musicPreferences)
         .task {
+          player.musicAccounts = accounts
+          accounts.onSessionChange = { [weak player] platform in
+            player?.sessionChanged(for: platform)
+          }
           player.cloud.attach(accounts)
+          if accounts.qqSession == nil, let owner = accounts.savedQQOwner() {
+            DownloadCenter.qq.use(account:owner, offlineOnly:true)
+          }
+          async let restore: Void = accounts.restoreQQ()
           await player.cloud.refresh()
+          await restore
         }
+
     }
   }
 }

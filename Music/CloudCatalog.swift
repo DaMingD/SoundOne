@@ -375,10 +375,10 @@ enum SongSearchOrder {
     }
     guard !matches.isEmpty else { return tracks }
     let references = Set(matches.compactMap { $0.track.originalSongID }.filter { $0 > 0 }.map(String.init))
-    let linkedArtists = Set(matches.filter { references.contains($0.track.id.rawID) }.map { $0.track.artist })
+    let linkedArtists = Set(matches.filter { $0.track.id.platform == .cloud && references.contains($0.track.id.rawID) }.map { $0.track.artist })
     func priority(_ item: (track: MusicTrack, studio: Bool, named: Bool)) -> Int {
       let song = item.track
-      let linked = references.contains(song.id.rawID)
+      let linked = song.id.platform == .cloud && references.contains(song.id.rawID)
       let cover = song.originCoverType == 2 || song.originalSongID != nil
       // An unrelated song can have the same name and its own original flag.
       let original = song.originCoverType == 1 && (references.isEmpty || linkedArtists.contains(song.artist))

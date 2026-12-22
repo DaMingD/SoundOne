@@ -122,6 +122,9 @@ enum PlaybackErrors {
     case LoginIssue.http(let status) where status == 429: return (.refused, status)
     case LoginIssue.http(let status): return (.server, status)
     case LoginIssue.malformed, LoginIssue.notReady: return (.server, nil)
+    case QQCatalog.PlaybackFailure.loginRequired: return (.login, nil)
+    case QQCatalog.PlaybackFailure.restricted: return (.unavailable, nil)
+    case QQCatalog.Failure.rejected(let code): return (.server, code)
     case ServiceError.invalidSession: return (.login, 301)
     case ServiceError.unavailable: return (.unavailable, nil)
     case CloudError.noAudio: return (.unavailable, nil)
@@ -354,7 +357,9 @@ struct PlaybackDiagnosticsView: View {
 
   struct Key: Hashable {
     let account: String
-    let song: String
+    let track: TrackID
+    let generation: Int
+    var song: String { track.storageKey }
     let level: String
   }
 
@@ -368,8 +373,8 @@ struct PlaybackDiagnosticsView: View {
   private let diagnostics: PlaybackDiagnostics
 
   private(set) var account = "guest"
-  private(set) var cooldownUntil: Date?
-  private(set) var cooldownCode = -460
+  private var generations: [MusicPlatform: Int] = [:]
+  private var refusals: [MusicPlatform: (code: Int, until: Date)] = [:]
   private var cache = [Key: PlaybackResource]()
   private final class Entry {
     let id: Int
@@ -415,12 +420,31 @@ struct PlaybackDiagnosticsView: View {
   func use(folder name: String, renew: Bool = false) {
     guard renew || name != account else { return }
     account = name
-    cache = [:]
-    for (_, entry) in inflight { entry.task.cancel() }
-    inflight = [:]
+    for platform in MusicPlatform.allCases { sessionChanged(for: platform) }
   }
 
-  var coolingDown: Bool { (cooldownUntil.map { $0 > now() }) ?? false }
+  /// Invalidate both completed and pending links, including re-login to the same account.
+  func sessionChanged(for platform: MusicPlatform) {
+    generations[platform, default: 0] += 1
+    cache = cache.filter { $0.key.track.platform != platform }
+    for (key, entry) in inflight where key.track.platform == platform {
+      entry.task.cancel()
+      inflight[key] = nil
+    }
+  }
+
+  private func isCurrent(_ key: Key) -> Bool {
+    key.account == account && key.generation == generations[key.track.platform, default: 0]
+  }
+
+  var coolingDown: Bool { refusals.values.contains { $0.until > now() } }
+  func coolingDown(for platform: MusicPlatform) -> Bool {
+    activeRefusal(for: platform) != nil
+  }
+  private func activeRefusal(for platform: MusicPlatform) -> (code: Int, until: Date)? {
+    guard let refusal = refusals[platform], refusal.until > now() else { return nil }
+    return refusal
+  }
 
   /// Highest level to ask for, capped by what the song itself offers.
   /// Highest level to ask for, capped by what the song itself offers. NetEase answers with the
@@ -449,23 +473,24 @@ struct PlaybackDiagnosticsView: View {
   var cachedCount: Int { cache.count }
 
   func invalidate(_ id: TrackID) {
-    cache = cache.filter { $0.key.song != id.rawID }
+    cache = cache.filter { $0.key.track != id }
   }
 
   /// Raises the priority of a queued prefetch that has become the song to play.
   func promote(_ id: TrackID) {
-    for (key, entry) in inflight where key.song == id.rawID { entry.priority = .current }
-    for i in queue.indices where queue[i].key.song == id.rawID { queue[i].priority = .current }
+    for (key, entry) in inflight where key.track == id { entry.priority = .current }
+    for i in queue.indices where queue[i].key.track == id { queue[i].priority = .current }
   }
 
   func resolve(_ track: MusicTrack, levels: [String], priority: Priority) async throws -> PlaybackResource {
-    let song = track.id.rawID
+    let song = track.id.storageKey
     if let why = track.unplayable {
       diagnostics.record(song: song, stage: .resolve, .unavailable, note: "歌曲信息标记不可播放")
       throw PlaybackIssue.unplayable(why)
     }
     let ladder = Self.ladder(levels, maxLevel: track.maxLevel)
-    let key = Key(account: account, song: song, level: ladder.first ?? "")
+    let key = Key(account: account, track: track.id,
+                  generation: generations[track.id.platform, default: 0], level: ladder.first ?? "")
     if let hit = cache[key] {
       if let expires = hit.expiresAt, expires.timeIntervalSince(now()) > margin {
         diagnostics.record(song: song, stage: .resolve, .cached, level: hit.level)
@@ -473,7 +498,7 @@ struct PlaybackDiagnosticsView: View {
       }
       cache[key] = nil
     }
-    if let until = cooldownUntil, until > now() {
+    if let (cooldownCode, until) = activeRefusal(for: key.track.platform) {
       diagnostics.record(song: song, stage: .resolve, .refused, code: cooldownCode, note: "冷却中，未发请求")
       throw PlaybackIssue.cooldown(code: cooldownCode, until: until)
     }
@@ -495,7 +520,7 @@ struct PlaybackDiagnosticsView: View {
       let media = try await entry.task.value
       // A link fetched for an account that has since changed is never handed out.
       try Task.checkCancellation()
-      guard key.account == account else { throw CancellationError() }
+      guard isCurrent(key) else { throw CancellationError() }
       return media
     } onCancel: {
       Task { @MainActor in self.leave(key, entry) }
@@ -517,14 +542,14 @@ struct PlaybackDiagnosticsView: View {
     while true {
       try Task.checkCancellation()
       // The cooldown may have started while this request waited.
-      if let until = cooldownUntil, until > now() { throw PlaybackIssue.cooldown(code: cooldownCode, until: until) }
+      if let (cooldownCode, until) = activeRefusal(for: key.track.platform) { throw PlaybackIssue.cooldown(code: cooldownCode, until: until) }
       guard await acquire(key) else { throw CancellationError() }
       // While waiting for a slot the account may have changed or a refusal arrived: send nothing.
-      if key.account != account || Task.isCancelled {
+      if !isCurrent(key) || Task.isCancelled {
         release()
         throw CancellationError()
       }
-      if let until = cooldownUntil, until > now() {
+      if let (cooldownCode, until) = activeRefusal(for: key.track.platform) {
         release()
         diagnostics.record(song: key.song, stage: .resolve, .refused, code: cooldownCode, note: "冷却中，未发请求")
         throw PlaybackIssue.cooldown(code: cooldownCode, until: until)
@@ -541,7 +566,7 @@ struct PlaybackDiagnosticsView: View {
         }
         release()
         // A result for an account that has since signed out is not kept.
-        if key.account == account && !Task.isCancelled { store(media, for: key) }
+        if isCurrent(key) && !Task.isCancelled { store(media, for: key) }
         diagnostics.record(song: key.song, stage: .resolve, media.isPreview ? .quality : .ok, requests: 1,
                            level: media.level, note: media.isPreview ? "仅试听片段" : (attempt > 1 ? "第 \(attempt) 次成功" : ""))
         return media
@@ -549,8 +574,7 @@ struct PlaybackDiagnosticsView: View {
         release()
         let (category, code) = PlaybackErrors.classify(error)
         if category == .refused {
-          cooldownCode = code ?? -460
-          cooldownUntil = now().addingTimeInterval(cooldown)
+          refusals[id.platform] = (code ?? -460, now().addingTimeInterval(cooldown))
           diagnostics.record(song: key.song, stage: .resolve, .refused, code: code, requests: 1, level: ladder.first,
                              note: (inflight[key]?.priority == .prefetch ? "预取" : "播放") + "被拒，开始冷却")
           throw error
