@@ -4,7 +4,9 @@
 
 # SoundOne · 听一
 
-**[访问官网 soundone.cn](https://soundone.cn/)** · [官网源码](Website/)
+**[下载 v0.2.3 未签名 IPA](https://github.com/DaMingD/SoundOne/releases/download/v0.2.3/SoundOne-0.2.3-unsigned.ipa)** · [GitHub Releases](https://github.com/DaMingD/SoundOne/releases) · [访问官网](https://soundone.cn/) · [官网源码](Website/)
+
+适用于 iOS 26 及以上版本的 iPhone。安装前需自行重签，SHA-256 校验值见发布页。
 
 **基于 SwiftUI 与 Liquid Glass 打造的原生 iOS 音乐播放器**
 
