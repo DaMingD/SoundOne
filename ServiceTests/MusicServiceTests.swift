@@ -1351,3 +1351,28 @@ extension MusicServiceTests {
     XCTAssertEqual(player.cloud.lists.first?.id,12)
   }
 }
+
+extension MusicServiceTests {
+  func testAutomaticSourceRankingAndManualPin() throws {
+    var cloud = recording(.cloud)
+    var qq = recording(.qq)
+    cloud.maxLevel = "exhigh"
+    qq.maxLevel = "hires"
+    let pair = [cloud,qq]
+    let songs = OnlineCatalog.shared.songs(for:pair)
+    func score(_ t: MusicStudio.MusicTrack) -> Int {
+      UnifiedSearch.preference(t,qqSignedIn:true,qqVIP:true,cloudVIP:true)
+    }
+    XCTAssertEqual(UnifiedSearch.selection(pair,manual:nil,score:score)?.id,songs[1].id)
+    XCTAssertEqual(UnifiedSearch.selection(pair,manual:nil,score:score)?.alternateID,songs[0].id)
+    let pinned = try XCTUnwrap(UnifiedSearch.selection(pair,manual:cloud.id,score:score))
+    XCTAssertEqual(pinned,songs[0])
+    XCTAssertNil(pinned.alternateID)
+    XCTAssertNil(UnifiedSearch.selection([cloud],manual:nil,score:score)?.alternateID)
+    XCTAssertGreaterThan(UnifiedSearch.preference(cloud,qqSignedIn:true,qqVIP:true,cloudVIP:false,downloaded:"standard"),score(qq))
+    XCTAssertLessThan(UnifiedSearch.preference(qq,qqSignedIn:true,qqVIP:true,cloudVIP:true,coolingDown:true),score(cloud))
+    XCTAssertEqual(UnifiedSearch.preference(qq,qqSignedIn:true,qqVIP:true,cloudVIP:true,ceiling:"exhigh"),score(cloud))
+    qq.aliases = ["Karaoke"]
+    XCTAssertFalse(UnifiedSearch.sameRecording(cloud,qq))
+  }
+}

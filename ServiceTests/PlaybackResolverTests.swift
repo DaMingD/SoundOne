@@ -2446,3 +2446,173 @@ extension PlaybackResolverTests {
     }
   }
 }
+
+extension PlaybackResolverTests {
+  private func pairedSong(_ song: Song, qqFirst: Bool = true) throws -> Song {
+    let cloud = try XCTUnwrap(song.remote)
+    let qq = MusicTrack(id:.init(platform:.qq,origin:.online,rawID:"pair" + cloud.id.rawID),
+                        title:cloud.title,artist:cloud.artist,album:nil,artwork:nil,durationMS:cloud.durationMS,isrc:nil)
+    _ = OnlineCatalog.shared.song(for:qq)
+    return try XCTUnwrap(UnifiedSearch.selection([cloud,qq],manual:nil) { ($0.id.platform == .qq) == qqFirst ? 20 : 10 })
+  }
+
+  func testAlternateOnStartBeforeSkippingAndShuffleRestore() async throws {
+    try await withPlayer({ player,songs,calls in
+      let first = try self.pairedSong(songs[0])
+      player.setMode(.shuffle)
+      player.select(first,in:[first,songs[1]],from:"测试队列")
+      await self.until(6) { player.advancing }
+      XCTAssertEqual(player.current,songs[0])
+      XCTAssertTrue(player.advancing)
+      XCTAssertEqual(player.queueSource,"测试队列")
+      XCTAssertNil(player.current.alternateID)
+      XCTAssertEqual(player.replacedSourceID,first.id)
+      player.setMode(.sequence)
+      XCTAssertEqual(player.queue,[songs[0],songs[1]])
+      XCTAssertEqual(Array(calls.ids.prefix(2)),["pair971","971"])
+    },fail:{ $0 == "pair971" ? ServiceError.unavailable : nil })
+  }
+
+  func testAlternateKeepsPositionAndDoesNotBounceBack() async throws {
+    try await withPlayer { player,songs,calls in
+      let first = try self.pairedSong(songs[0])
+      player.select(first,in:[first])
+      await self.until(5) { player.advancing }
+      player.seek(8)
+      await self.until(3) { player.position > 8.1 }
+      player.debugFail(incoming:false,kind:.network)
+      await self.until(5) { player.current == songs[0] && player.advancing }
+      XCTAssertEqual(player.current,songs[0])
+      XCTAssertGreaterThan(player.position,8)
+      player.debugFail(incoming:false,kind:.unavailable)
+      await self.until(2) { !player.playing }
+      XCTAssertFalse(player.playing)
+      XCTAssertEqual(calls.ids,["pair971","971"])
+    }
+  }
+
+  func testAlternateCancelledByPause() async throws {
+    try await withPlayer({ player,songs,calls in
+      let first = try self.pairedSong(songs[0])
+      player.select(first,in:[first])
+      await self.until(4) { calls.ids.contains("971") }
+      XCTAssertTrue(calls.ids.contains("971"))
+      player.pauseIfPlaying()
+      try await Task.sleep(for:.milliseconds(850))
+      XCTAssertEqual(player.current,first)
+      XCTAssertFalse(player.playing)
+    },delay:.milliseconds(600),fail:{ $0 == "pair971" ? ServiceError.unavailable : nil })
+  }
+
+  func testAlternateCancelledByAccountChange() async throws {
+    try await withPlayer({ player,songs,calls in
+      let first = try self.pairedSong(songs[0])
+      player.select(first,in:[first])
+      await self.until(4) { calls.ids.contains("971") }
+      XCTAssertTrue(calls.ids.contains("971"))
+      player.sessionChanged(for:.qq)
+      try await Task.sleep(for:.milliseconds(650))
+      XCTAssertFalse(player.playing)
+      XCTAssertEqual(player.current,first)
+      XCTAssertEqual(calls.ids,["pair971","971"])
+    },delay:.milliseconds(400),fail:{ $0 == "pair971" ? ServiceError.unavailable : nil })
+  }
+
+  func testAlternateRejectsPreview() async throws {
+    try await withPlayer { player,songs,_ in
+      let first = try self.pairedSong(songs[0])
+      let url = try self.wav()
+      Player.debugResolver = { id in
+        if id.platform == .qq { throw ServiceError.unavailable }
+        return PlaybackResource(url:url,quality:.high,expiresAt:nil,isPreview:true,level:"exhigh")
+      }
+      player.select(first,in:[first])
+      await self.until(4) { !player.playing }
+      XCTAssertFalse(player.playing)
+      XCTAssertEqual(player.current,first)
+      XCTAssertEqual(player.queue,[first])
+    }
+  }
+
+  func testAlternatePrefersFullOverTrialAndRetainsTrialIfNeeded() async throws {
+    for fullAvailable in [true,false] {
+      try await withPlayer { player,songs,_ in
+        let first = try self.pairedSong(songs[0])
+        let url = try self.wav()
+        Player.debugResolver = { id in
+          if id.platform == .cloud && !fullAvailable { throw ServiceError.unavailable }
+          return PlaybackResource(url:url,quality:.high,expiresAt:nil,isPreview:id.platform == .qq,level:"exhigh")
+        }
+        player.select(first,in:[first])
+        await self.until(5) { player.advancing }
+        XCTAssertTrue(player.advancing)
+        XCTAssertEqual(player.current,fullAvailable ? songs[0] : first)
+        XCTAssertEqual(player.streamMedia?.isPreview,!fullAvailable)
+      }
+    }
+  }
+
+  func testAlternateDoesNotOverrideNextTrack() async throws {
+    try await withPlayer({ player,songs,calls in
+      let first = try self.pairedSong(songs[0])
+      player.select(first,in:[first,songs[1]])
+      await self.until(4) { calls.ids.contains("971") }
+      XCTAssertTrue(calls.ids.contains("971"))
+      player.move(1)
+      await self.until(4) { player.advancing }
+      XCTAssertTrue(player.advancing)
+      XCTAssertEqual(player.current,songs[1])
+      XCTAssertEqual(player.queue.first?.id,first.id)
+    },delay:.milliseconds(400),fail:{ $0 == "pair971" ? ServiceError.unavailable : nil })
+  }
+
+  func testAlternateSurvivesQueueUndoAndRestore() async throws {
+    try await withPlayer { player,songs,_ in
+      let first = try self.pairedSong(songs[0])
+      player.select(first,in:[first,songs[1]])
+      player.pauseIfPlaying()
+      player.clearQueue()
+      player.undoClear()
+      XCTAssertEqual(player.current.alternateID,songs[0].id)
+      player.accountChanged()
+      XCTAssertEqual(player.queue.first?.alternateID,songs[0].id)
+      XCTAssertFalse(player.playing)
+    }
+  }
+
+  func testAlternateRechecksQQLoginAndRecording() async throws {
+    try await withPlayer({ player,songs,calls in
+      let cloud = try self.pairedSong(songs[0],qqFirst:false)
+      player.select(cloud,in:[cloud])
+      await self.until(3) { !player.playing }
+      XCTAssertEqual(calls.ids,["971"])
+      var wrong = try self.pairedSong(songs[0])
+      wrong.alternateID = songs[1].id
+      player.select(wrong,in:[wrong])
+      await self.until(3) { !player.playing }
+      XCTAssertEqual(calls.ids,["971","pair971"])
+    },fail:{ _ in ServiceError.unavailable })
+  }
+
+  func testAlternateCloudToQQWithVerifiedSession() async throws {
+    struct Verifier: AccountVerifier {
+      let platform = MusicPlatform.qq
+      func verify(session:Data) async throws -> MusicAccount {
+        MusicAccount(platform:.qq,userID:"77",nickname:"Fixture",membership:nil)
+      }
+    }
+    let store = SessionStore(service:UUID().uuidString)
+    defer { try? store.remove(.qq) }
+    let accounts = MusicAccounts(store:store)
+    try await accounts.connect(JSONEncoder().encode(QQSession(method:.qq,user:"77",key:"fixture")),using:Verifier())
+    try await withPlayer({ player,songs,calls in
+      player.musicAccounts = accounts
+      let first = try self.pairedSong(songs[0],qqFirst:false)
+      player.select(first,in:[first])
+      await self.until(5) { player.advancing }
+      XCTAssertTrue(player.advancing)
+      XCTAssertEqual(player.current.platform,.qq)
+      XCTAssertEqual(calls.ids,["971","pair971"])
+    },fail:{ $0 == "971" ? ServiceError.unavailable : nil })
+  }
+}

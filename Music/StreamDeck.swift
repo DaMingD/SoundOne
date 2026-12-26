@@ -173,13 +173,22 @@ import AVFoundation
     if player.rate > 0 && player.rate != 1 { player.rate = 1 }
   }
 
-  func play(from seconds: Double, mixRate: Double = 1) {
+  // Hold a trial clip silent until the player checks the other matched recording.
+  private var deferPreview = false
+  var awaitingPreviewDecision: Bool { deferPreview && resource?.isPreview == true }
+
+  func play(from seconds: Double, mixRate: Double = 1, deferPreview: Bool = false) {
+    self.deferPreview = deferPreview
     resetProgress()
     if player.currentItem?.status == .failed || failure != nil { dropItem() }
     wantsPlay = true
     ended = false
     failure = nil
     failureCode = nil
+    if awaitingPreviewDecision && !stale {
+      startAt = seconds
+      return
+    }
     if player.currentItem != nil && !stale {
       if abs(currentTime - seconds) > 0.001 { seek(seconds) }
       if !seeking {
@@ -405,7 +414,7 @@ import AVFoundation
         try Task.checkCancellation()
         self.resource = media
         // Attach the item only when playback (or preloading) is wanted; a prefetch keeps the URL.
-        if self.wantsPlay || self.preloading { self.attach(media) }
+        if !self.awaitingPreviewDecision && (self.wantsPlay || self.preloading) { self.attach(media) }
       } catch {
         // A cancelled lookup (song left, account changed) is not a playback failure.
         if !Task.isCancelled && self.loadGeneration == generation {

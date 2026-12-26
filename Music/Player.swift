@@ -6,6 +6,12 @@ struct Song: Identifiable, Hashable {
   let title: String
   let artist: String
   let platform: MusicPlatform
+  // Only automatic selections carry an alternate. It is queue context, not song identity.
+  var alternateID: Int? = nil
+  static func == (lhs: Song, rhs: Song) -> Bool {
+    lhs.id == rhs.id && lhs.platform == rhs.platform && lhs.title == rhs.title && lhs.artist == rhs.artist
+  }
+  func hash(into hasher: inout Hasher) { hasher.combine(id) }
   var source: String { platform.displayName }
   /// Stands in before anything has been played. Never shown: the mini player waits for a real song.
   static let idle = Song(id: 0, title: "未在播放", artist: "", platform: .cloud)
@@ -171,6 +177,7 @@ extension EnvironmentValues {
     willSet {
       if deck !== newValue {
         remote.stopScan()
+        cancelAlternate()
         cancelQualityChange()
       }
     }
@@ -216,6 +223,8 @@ extension EnvironmentValues {
   }
 
   func sessionChanged(for platform: MusicPlatform) {
+    // A pending handoff spans both accounts. Do not restart it under a new identity.
+    if alternate != nil { pauseIfPlaying() }
     resolver.sessionChanged(for: platform)
     guard platform == .qq else { return }
     if usesQQRadio { restoreQueue(resume:false) }
@@ -408,6 +417,12 @@ extension EnvironmentValues {
     var mode: PlayMode? = nil
     var source: String? = nil
     var original: [Int]? = nil
+    var alternates: [Int:Int]? = nil
+    func song(_ id: Int) -> Song? {
+      guard var song = Song.find(id) else { return nil }
+      song.alternateID = alternates?[id]
+      return song
+    }
   }
   // One in-memory edit per account. Never rewind a song that kept playing.
   private var queueUndo: (title: String, snapshot: Snapshot)?
@@ -417,14 +432,14 @@ extension EnvironmentValues {
   private func rememberQueue(_ title: String = "撤销清空") {
     guard !roaming, current.isOnline, !queue.isEmpty else { return }
     queueUndo = (title, Snapshot(ids: queue.map(\.id), current: current.id, seconds: playbackTime,
-      volume: volume, mode: mode, source: queueSource, original: originalOrder?.map(\.id)))
+      volume: volume, mode: mode, source: queueSource, original: originalOrder?.map(\.id), alternates: alternateSlots(queue)))
   }
 
   func undoClear() { undoQueueEdit() }
 
   func undoQueueEdit() {
     guard !roaming, let saved = queueUndo?.snapshot else { return }
-    let songs = saved.ids.compactMap { Song.find($0) }
+    let songs = saved.ids.compactMap(saved.song)
     guard songs.count == saved.ids.count, let song = songs.first(where: { $0.id == saved.current }) else {
       queueUndo = nil
       show("原队列已不可用")
@@ -437,7 +452,7 @@ extension EnvironmentValues {
     } else if !songs.contains(current) { return }
     queue = songs
     let ids = Set(saved.ids)
-    originalOrder = saved.original?.filter { ids.contains($0) }.compactMap { Song.find($0) }
+    originalOrder = saved.original?.filter { ids.contains($0) }.compactMap(saved.song)
     queueSource = saved.source
     mode = saved.mode ?? .sequence
     queueUndo = nil
@@ -459,7 +474,10 @@ extension EnvironmentValues {
     didSet { applyVolume() }
   }
   private(set) var queue: [Song] = []
-  private(set) var current = Song.idle
+  private(set) var current = Song.idle {
+    didSet { replacedSourceID = nil }
+  }
+  private(set) var replacedSourceID: Int?
   /// Where the queue came from (歌单名、每日推荐…).
   private(set) var queueSource: String?
   /// The queue before shuffling, so turning shuffle off restores the original order.
@@ -568,6 +586,7 @@ extension EnvironmentValues {
       remote.refresh(self)
       guard playing else {
         clock = nil
+        cancelAlternate()
         activity.pausedListening()
         missingOutputSince = nil
         return
@@ -658,7 +677,12 @@ extension EnvironmentValues {
       guard let self else { return [] }
       var keep = Set(self.queue.map(\.id)).union(self.favorites).union(self.activity.recentIDs)
       keep.insert(self.current.id)
-      if let undo = self.queueUndo { keep.formUnion(undo.snapshot.ids) }
+      keep.formUnion(self.queue.compactMap(\.alternateID))
+      if let saved = self.previous { keep.formUnion(saved.queue.compactMap(\.alternateID)) }
+      if let undo = self.queueUndo {
+        keep.formUnion(undo.snapshot.ids)
+        if let slots = undo.snapshot.alternates { keep.formUnion(slots.values) }
+      }
       keep.formUnion(self.cloud.liked.map(\.id))
       keep.formUnion(self.cloud.daily.map(\.id))
       keep.formUnion(self.qqLibrary.favorites.map(\.id))
@@ -706,11 +730,11 @@ extension EnvironmentValues {
     mode = state.mode ?? .sequence
     volume = min(1, max(0, state.volume))
     var seen = Set<Int>()
-    let restored = state.ids.compactMap { Song.find($0) }.filter { seen.insert($0.id).inserted }
+    let restored = state.ids.compactMap(state.song).filter { seen.insert($0.id).inserted }
     guard let song = restored.first(where: { $0.id == state.current }), prepare(song) else { return }
     queue = restored
     queueSource = state.source
-    originalOrder = state.original?.compactMap { Song.find($0) }.filter { seen.contains($0.id) }
+    originalOrder = state.original?.compactMap(state.song).filter { seen.contains($0.id) }
     seek(state.seconds, persist: false)
     remote.refresh(self)
     #if DEBUG
@@ -719,13 +743,13 @@ extension EnvironmentValues {
     #endif
   }
 
-  private func prepare(_ song: Song, level: String? = nil) -> Bool {
+  private func prepare(_ song: Song, level: String? = nil, ready: StreamDeck? = nil) -> Bool {
     guard song.isOnline else { return false }
     // A prepared deck is reused only when it is for this song, at the default quality, and healthy.
     let reuse = level == nil && nextDeck?.track.id == song.remote?.id && nextDeck?.failure == nil ? nextDeck : nil
     // Going back to the song just left reuses its paused deck (link and buffered audio).
-    let back = level == nil && reuse == nil ? takeRecent(song) : nil
-    guard let next = reuse ?? back ?? makeDeck(song, level: level) else {
+    let back = ready == nil && level == nil && reuse == nil ? takeRecent(song) : nil
+    guard let next = ready ?? reuse ?? back ?? makeDeck(song, level: level) else {
       problem = "找不到这首歌的信息"
       return false
     }
@@ -760,6 +784,12 @@ extension EnvironmentValues {
     return true
   }
 
+  private func alternateSlots(_ songs: [Song]) -> [Int:Int]? {
+    var slots = [Int:Int]()
+    for song in songs where song.alternateID != nil { slots[song.id] = song.alternateID }
+    return slots.isEmpty ? nil : slots
+  }
+
   func save() {
     guard let shelf else { return }
     #if DEBUG
@@ -773,7 +803,8 @@ extension EnvironmentValues {
       ids: (previous?.queue ?? queue).map(\.id),
       current: previous?.song.id ?? current.id, seconds: previous?.time ?? playbackTime,
       volume: volume, mode: mode, source: previous == nil ? queueSource : previous?.source,
-      original: (previous == nil ? originalOrder : previous?.original)?.map(\.id))
+      original: (previous == nil ? originalOrder : previous?.original)?.map(\.id),
+      alternates: alternateSlots(previous?.queue ?? queue))
     if let data = try? JSONEncoder().encode(snapshot) {
       prefs.set(data, forKey: "playback.v1." + shelf)
     }
@@ -1002,7 +1033,7 @@ extension EnvironmentValues {
       guard activateAudio() else { return }
       if TransitionSettings.current.mode != .off { deck.enableContinuousQueue() }
       applyVolume()
-      deck.play(from: position)
+      deck.play(from: position, deferPreview:pendingHistory && current.alternateID != nil && manualLevel == nil)
       buffering = deck.buffering
       playing = true
     }
@@ -1307,7 +1338,12 @@ extension EnvironmentValues {
           return
         }
       }
+      if tryAlternate(after: deck) { return }
       handle(failure, kind: deck.failureKind)
+      return
+    }
+    if deck.awaitingPreviewDecision {
+      if !tryAlternate(after:deck) { deck.play(from:position) }
       return
     }
     if deck.ended {
@@ -1398,6 +1434,82 @@ extension EnvironmentValues {
       ready.prefetch()
     }
     nextDeck = ready
+  }
+
+  private struct Alternate {
+    let song: Song
+    let deck: StreamDeck
+    let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+  }
+  @ObservationIgnored private var alternate: Alternate?
+
+  private func cancelAlternate() {
+    alternate?.deck.stop()
+    alternate = nil
+  }
+
+  // Driven by the current deck's clock, so a pause, skip or account change cannot
+  // let an old lookup start audio. Leave the original failure intact until handoff.
+  private func tryAlternate(after failed: StreamDeck) -> Bool {
+    guard let id = current.alternateID, !roaming,
+          let index = queue.firstIndex(where: { $0.id == current.id }),
+          !queue.contains(where: { $0.id == id }) else {
+      cancelAlternate()
+      return false
+    }
+    if alternate == nil {
+      guard let song = Song.find(id), let track = song.remote, let original = current.remote,
+            UnifiedSearch.sameRecording(original, track) else { return false }
+      let local = DownloadCenter.center(song.platform).localResource(for:track.id) != nil
+      guard local || (NetworkMonitor.shared.connected && track.unplayable == nil &&
+        !resolver.coolingDown(for:song.platform) &&
+        (song.platform != .qq || musicAccounts?.qqSession?.valid == true)),
+        let candidate = makeDeck(song) else { return false }
+      remote.stopScan()
+      cancelQualityChange()
+      if !failed.awaitingPreviewDecision {
+        observeAudio(Self.category(failed.failureKind), code:failed.failureCode)
+      }
+      if failed.currentTime > 0 { position = failed.currentTime }
+      failed.pause()
+      failed.cancelSuccessor()
+      buffering = true
+      activity.pausedListening()
+      candidate.volume = 0
+      alternate = Alternate(song:song, deck:candidate)
+      candidate.preload()
+      return true
+    }
+    guard let pending = alternate, pending.song.id == id else {
+      cancelAlternate()
+      return false
+    }
+    let candidate = pending.deck
+    candidate.check()
+    guard candidate.failure == nil, candidate.resource?.isPreview != true,
+          ContinuousClock.now < pending.deadline else {
+      cancelAlternate()
+      return false
+    }
+    guard candidate.readyForHandoff else { return true }
+    let at = position
+    guard at < (candidate.duration ?? .infinity) else {
+      cancelAlternate()
+      return false
+    }
+    // The replacement carries no reverse link. Both sources failing cannot loop.
+    let oldID = current.id
+    let history = pendingHistory
+    alternate = nil
+    guard prepare(pending.song, ready:candidate) else { candidate.stop(); return false }
+    replacedSourceID = oldID
+    queue[index] = pending.song
+    if let i = originalOrder?.firstIndex(where: { $0.id == oldID }) { originalOrder?[i] = pending.song }
+    pendingHistory = history
+    position = at
+    toggle()
+    remote.refresh(self, artwork:true)
+    return true
   }
 
   /// Decides what a playback failure means: wait for the network, skip, or tell the listener.
@@ -1551,7 +1663,7 @@ extension EnvironmentValues {
   /// Keep the current item audible while the replacement resolves and buffers.
   func switchQuality(to level: String) {
     deck?.checkSuccessor()
-    guard let original = deck, current.isOnline, level != pendingLevel else { return }
+    guard alternate == nil, let original = deck, current.isOnline, level != pendingLevel else { return }
     guard !waitingForNetwork else {
       show("正在等待网络恢复，请稍后切换音质")
       return

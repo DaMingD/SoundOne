@@ -513,6 +513,7 @@ extension WelcomeTests {
     let qq = app.buttons.matching(NSPredicate(format:"label CONTAINS '需登录'")).firstMatch
     XCTAssertTrue(qq.waitForExistence(timeout:5))
     XCTAssertFalse(qq.isEnabled)
+    XCTAssertTrue(app.buttons["自动选择"].exists)
     XCTAssertTrue(app.buttons.matching(NSPredicate(format:"label BEGINSWITH '网易云音乐'")).firstMatch.exists)
   }
 }

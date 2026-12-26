@@ -636,7 +636,7 @@ enum UnifiedSearch {
       return Set(["live","现场","翻唱","伴奏","remix","demo","instrumental","acoustic","演唱会","钢琴版"]
         .filter { marker in labels.contains { $0.contains(marker) } })
     }
-    guard versions(a) == versions(b) else { return false }
+    guard versions(a) == versions(b), a.versionTags == b.versionTags else { return false }
     if let x = a.isrc, let y = b.isrc, !x.isEmpty, !y.isEmpty { return key(x) == key(y) }
     if let x = a.durationMS, let y = b.durationMS, x > 0, y > 0 { return abs(x - y) <= 2500 }
     let album = key(a.album ?? "")
@@ -693,10 +693,26 @@ enum UnifiedSearch {
     return (best(artists),best(albums))
   }
 
-  static func preference(_ track: MusicTrack, qqSignedIn: Bool, qqVIP: Bool, cloudVIP: Bool) -> Int {
+  private static let requiresLogin = -100
+
+  static func selection(_ choices: [MusicTrack], manual: TrackID?, score: (MusicTrack) -> Int) -> Song? {
+    let pinned = choices.first { $0.id == manual }
+    guard let track = pinned ?? choices.max(by: { score($0) < score($1) }),
+          let slot = OnlineCatalog.shared.slot(of:track.id),
+          var song = OnlineCatalog.shared.song(slot) else { return nil }
+    if pinned == nil, let other = choices.first(where: { $0.id != track.id }), score(other) > requiresLogin {
+      song.alternateID = OnlineCatalog.shared.slot(of:other.id)
+    }
+    return song
+  }
+
+  static func preference(_ track: MusicTrack, qqSignedIn: Bool, qqVIP: Bool, cloudVIP: Bool,
+                         downloaded: String? = nil, ceiling: String? = nil, coolingDown: Bool = false) -> Int {
+    if let downloaded { return 100 + QualityPolicy.rank(downloaded) }
     if track.unplayable != nil { return -150 }
-    if track.id.platform == .qq && !qqSignedIn { return -100 }
-    let quality = QualityPolicy.rank(track.maxLevel ?? "")
+    if track.id.platform == .qq && !qqSignedIn { return requiresLogin }
+    if coolingDown { return -50 }
+    let quality = min(QualityPolicy.rank(track.maxLevel ?? ""), ceiling.map(QualityPolicy.rank) ?? Int.max)
     if track.id.platform == .qq { return qqVIP ? 20 + quality : quality }
     if track.fee == 4 || (track.fee == 1 && !cloudVIP) { return -10 }
     return (cloudVIP ? 20 : 0) + quality
@@ -721,19 +737,29 @@ struct UnifiedSongs: View {
     let choices: [MusicTrack]
   }
 
+  private func availableOffline(_ song: Song) -> Bool {
+    DownloadCenter.center(song.platform).isDownloaded(song)
+  }
+
   private var rows: [Row] {
     let qq = accounts.verified[.qq]
     let cloudVIP = player.cloud.profile?.vip != nil
+    let ceiling = QualityPolicy.current.ladder.first
     func score(_ track: MusicTrack) -> Int {
-      UnifiedSearch.preference(track, qqSignedIn:qq != nil, qqVIP:qq?.membership != nil, cloudVIP:cloudVIP)
+      UnifiedSearch.preference(track, qqSignedIn:qq != nil, qqVIP:qq?.membership != nil, cloudVIP:cloudVIP,
+        downloaded: DownloadCenter.center(track.id.platform).record(for:track.id).map { $0.level ?? "" },
+        ceiling:ceiling, coolingDown:player.resolver.coolingDown(for:track.id.platform))
     }
     return groups.compactMap { group in
       let choices = [group.primary, group.alternate].compactMap { $0 }.filter {
         (source == nil || $0.id.platform == source) && (!hqOnly || QualityPolicy.rank($0.maxLevel ?? "") >= QualityPolicy.rank("lossless"))
       }
       let id = group.primary.id
-      guard let track = choices.first(where: { selections[id] == $0.id }) ?? choices.max(by: { score($0) < score($1) }),
-            let slot = OnlineCatalog.shared.slot(of:track.id), let song = OnlineCatalog.shared.song(slot) else { return nil }
+      guard let song = UnifiedSearch.selection(choices, manual:selections[id], score:score) else { return nil }
+      // After failover the visible row, red heart and actions follow the audible source.
+      if player.replacedSourceID == song.id, song.alternateID == player.current.id {
+        return Row(id:id, song:player.current, choices:choices)
+      }
       return Row(id:id, song:song, choices:choices)
     }
   }
@@ -741,30 +767,37 @@ struct UnifiedSongs: View {
   var body: some View {
     let list = rows
     let guest = accounts.verified[.qq] == nil
-    let queue = list.map(\.song).filter { (!guest || $0.platform != .qq) && $0.remote?.unplayable == nil }
+    let queue = list.map(\.song).filter {
+      ((!guest || $0.platform != .qq) && $0.remote?.unplayable == nil) || availableOffline($0)
+    }
     VStack(alignment:.leading, spacing:8) {
       if hqOnly && list.isEmpty { Text("当前结果中没有无损或 Hi-Res 歌曲").font(.footnote).foregroundStyle(.secondary) }
       if queue.count > 1 { PlayAllBar(songs:queue, playTitle:"播放全部").simultaneousGesture(TapGesture().onEnded { commit() }) }
       LazyVStack(spacing:0) {
         ForEach(list) { row in
           HStack(spacing:6) {
-            let needsLogin = guest && row.song.platform == .qq
-            let blocked = row.song.remote?.unplayable
+            let needsLogin = guest && row.song.platform == .qq && !availableOffline(row.song)
+            let blocked = availableOffline(row.song) ? nil : row.song.remote?.unplayable
             SongRow(song:row.song, queue:queue, loginAction:needsLogin ? { presentLogin = true } : blocked.map { reason in
               { player.show(reason.isEmpty ? "当前音源暂不可播放，请尝试其他版本" : reason) }
             })
               .simultaneousGesture(TapGesture().onEnded { commit() })
             if row.choices.count > 1 {
               Menu {
+                Button {
+                  selections[row.id] = nil
+                } label: {
+                  Label("自动选择", systemImage:selections[row.id] == nil ? "checkmark" : "wand.and.stars")
+                }
                 ForEach(row.choices) { track in
                   Button {
                     selections[row.id] = track.id
                   } label: {
                     let name = track.id.platform.displayName
                     let quality = track.maxLevel.map { " · " + QualityPolicy.title($0) } ?? ""
-                    let login = track.id.platform == .qq && accounts.verified[.qq] == nil
-                    Label(name + quality + (login ? " · 需登录" : ""), systemImage:track.id.platform == row.song.platform ? "checkmark" : "music.note")
-                  }.disabled(track.id.platform == .qq && accounts.verified[.qq] == nil)
+                    let login = track.id.platform == .qq && guest && DownloadCenter.qq.record(for:track.id) == nil
+                    Label(name + quality + (login ? " · 需登录" : ""), systemImage:selections[row.id] == track.id ? "checkmark" : track.id.platform == row.song.platform ? "speaker.wave.2" : "music.note")
+                  }.disabled(track.id.platform == .qq && guest && DownloadCenter.qq.record(for:track.id) == nil)
                 }
               } label: {
                 Image(systemName:"arrow.left.arrow.right.circle")
