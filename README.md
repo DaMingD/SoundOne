@@ -4,7 +4,7 @@
 
 # SoundOne · 听一
 
-**[下载 v0.2.3 未签名 IPA](https://github.com/DaMingD/SoundOne/releases/download/v0.2.3/SoundOne-0.2.3-unsigned.ipa)** · [GitHub Releases](https://github.com/DaMingD/SoundOne/releases) · [访问官网](https://soundone.cn/) · [官网源码](Website/)
+**[下载 v0.2.4 未签名 IPA](https://github.com/DaMingD/SoundOne/releases/download/v0.2.4/SoundOne-0.2.4-unsigned.ipa)** · [GitHub Releases](https://github.com/DaMingD/SoundOne/releases) · [访问官网](https://soundone.cn/) · [官网源码](Website/)
 
 适用于 iOS 26 及以上版本的 iPhone。安装前需自行重签，SHA-256 校验值见发布页。
 
@@ -16,7 +16,7 @@
 <p>
   <img src="https://img.shields.io/badge/Platform-iOS%2026%2B-000000?style=flat-square&logo=apple&logoColor=white" alt="Platform iOS 26+" />
   <img src="https://img.shields.io/badge/SwiftUI-Native-F05138?style=flat-square&logo=swift&logoColor=white" alt="SwiftUI" />
-  <img src="https://img.shields.io/badge/Version-0.2.3-FA2D48?style=flat-square" alt="Version 0.2.3" />
+  <img src="https://img.shields.io/badge/Version-0.2.4-FA2D48?style=flat-square" alt="Version 0.2.4" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square" alt="License GPL-3.0" /></a>
 </p>
 
@@ -67,8 +67,9 @@
 
 ### 双平台听歌
 - 在个人中心分别登录网易云音乐和 QQ 音乐。QQ 音乐支持手机号验证码、微信扫码或手机 QQ 扫码，会员权益以所选账号为准。
-- 「综合」同时查询两边的歌曲。匹配到相同录音时，可在歌曲右侧选择音源。未登录 QQ 音乐时，「播放全部」跳过需要登录的 QQ 曲目。
+- 「综合」同时查询两边的歌曲。自动选源时，如果播放失败或只能试听，会尝试另一平台的同一录音。也可手动选择音源。未登录 QQ 音乐时，「播放全部」跳过需要登录的 QQ 曲目。
 - 在「资料库」统一查看喜欢的歌曲、歌单、专辑和关注的歌手。每日推荐默认合并两个账号的推荐，可在筛选菜单里选择音源。
+- 收藏和播放历史会合并匹配到的同一录音。跨平台添加歌曲到歌单前，可以预览匹配结果。
 - 两个平台的歌曲可以加入同一队列。QQ 音乐仅尝试保存确认允许免费下载的音质，在线可播放的歌曲可能无法下载。
 
 ### 播放引擎与音频衔接
