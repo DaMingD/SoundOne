@@ -327,23 +327,24 @@ private struct ShelfManager: View {
     let service = cloud.service
     let account = cloud.account?.userID
     for item in items {
-      guard !Task.isCancelled, account != nil, cloud.account?.userID == account,
+      guard !Task.isCancelled, let account, cloud.account?.userID == account,
             shelf.owner == DownloadCenter.shared.owner else { return }
       let ok: Bool
       switch item {
       case .album(let a):
         ok = await cloud.collections.toggle(.album, a.id, to: false, send: { try await service.subscribeAlbum(a.id, false) }, album: a)
       case .artist(let a):
-        ok = await cloud.collections.toggle(.artist, a.id, to: false, send: { try await service.followArtist(a.id, false) }, artist: a)
+        ok = await cloud.collections.toggle(.artist, a.id, to: false, send: { try await service.followArtist(a.id, false, userID: account) }, artist: a)
       case .list(let l): ok = await cloud.setSaved(l, false)
       case .song: continue
       }
-      guard shelf.owner == DownloadCenter.shared.owner else { return }
+      guard cloud.account?.userID == account, shelf.owner == DownloadCenter.shared.owner else { return }
       if ok {
         selected.remove(item.id)
         shelf.setPins([item.id], on: false)
       } else {
-        message = "同步已暂停，剩余 \(selected.count) 项已保留选择，可重试。"
+        let reason = kind == .artist ? cloud.collections.problem : nil
+        message = (reason.map { $0 + "。" } ?? "") + "同步已暂停，剩余 \(selected.count) 项已保留选择。"
         return
       }
     }
@@ -367,7 +368,7 @@ struct AllLibrarySongs: View {
   }
   private var songs: [Song] {
     let more = sources.flatMap { shelf.indexed[$0.id] ?? [] }
-    let songs = LibrarySongs.match(player.likedSongs + downloads + more + player.qqLibrary.indexSongs, query: query)
+    let songs = LibrarySongs.mergedRecordings(LibrarySongs.match(player.likedSongs + downloads + more + player.qqLibrary.indexSongs, query: query))
     switch sort {
     case 1: return songs.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     case 2: return songs.sorted { $0.artist.localizedStandardCompare($1.artist) == .orderedAscending }

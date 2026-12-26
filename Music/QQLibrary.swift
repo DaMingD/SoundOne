@@ -190,6 +190,40 @@ extension QQCatalog {
     guard body["retCode"] as? Int == 0 else { throw LibraryIssue.write }
   }
 
+  @MainActor func singerStatus(_ mid:String, account:QQSession) async throws -> Bool {
+    guard Self.valid(mid), account.valid, login?()?.user == account.user,
+          login?()?.key == account.key else { throw CancellationError() }
+    let data = try await rpc("Concern.ConcernSystemServer","cgi_qry_concern_status",
+      ["vec_userinfo":[["usertype":1,"userid":mid]],"opertype":5,"encrypt_singerid":1],account:account)
+    guard let map = data["map_singer_status"] as? [String:Any],
+          let status = map[mid] as? Int, [0,1].contains(status) else { throw Failure.malformed }
+    return status == 1
+  }
+
+  @MainActor func followSinger(_ mid:String, on:Bool) async throws {
+    guard Self.valid(mid), let account = login?(), account.valid else { throw PlaybackFailure.loginRequired }
+    var writeError: Error?
+    do {
+      let data = try await rpc("Concern.ConcernSystemServer","cgi_concern_user_v2",
+        ["opertype":on ? 0 : 1,"source":0,"encrypt_singerid":1,
+         "userinfo":["usertype":1,"userid":mid]],account:account)
+      guard let code = data["code"] as? Int else { throw LibraryIssue.write }
+      guard code == 0 else { throw Failure.rejected(code) }
+    } catch {
+      guard !(error is CancellationError) else { throw error }
+      writeError = error
+    }
+    try Task.checkCancellation()
+    // Never resubmit a write when the server may already have accepted it.
+    do {
+      let actual = try await singerStatus(mid,account:account)
+      guard actual == on else { throw LibraryIssue.write }
+    } catch {
+      if error is CancellationError { throw error }
+      throw writeError ?? error
+    }
+  }
+
   @MainActor func setFavorite(_ track: MusicTrack, liked: Bool) async throws {
     guard track.id.platform == .qq else { throw ServiceError.wrongSource }
     guard let account = login?(), account.valid else { throw PlaybackFailure.loginRequired }
@@ -345,6 +379,38 @@ extension QQCatalog {
   }
   var indexSongs: [Song] { indexSources.flatMap { indexed[$0.id] ?? [] } }
 
+  private(set) var pendingSingers = Set<QQSection>()
+  private var singerStates = [QQSection:Bool]()
+  private var partialSingers = false
+  func follows(_ id:QQSection) -> Bool? {
+    if let value = singerStates[id] { return value }
+    guard !partialSingers else { return nil }
+    return collections[.singers]?.contains { $0.id == id }
+  }
+
+  func readSinger(_ item:QQPage.Item, catalog:QQCatalog) async throws {
+    guard case .singer(let mid) = item.id, let account = catalog.login?() else { return }
+    let version = playlistVersions[item.id]
+    let on = try await catalog.singerStatus(mid,account:account)
+    guard version == playlistVersions[item.id], !pendingSingers.contains(item.id) else { return }
+    singerStates[item.id] = on
+  }
+
+  func setSinger(_ item:QQPage.Item, on:Bool, catalog:QQCatalog) async throws {
+    guard case .singer(let mid) = item.id, pendingSingers.insert(item.id).inserted else { return }
+    defer { pendingSingers.remove(item.id) }
+    try await catalog.followSinger(mid,on:on)
+    playlistVersions[item.id,default:0] += 1
+    playlistVersions[.singers,default:0] += 1
+    singerStates[item.id] = on
+    // Publish the verified edit even if the full list is still loading or unavailable.
+    if collections[.singers] == nil { partialSingers = true }
+    var list = collections[.singers] ?? []
+    list.removeAll { $0.id == item.id }
+    if on { list.insert(item,at:0) }
+    collections[.singers] = list
+  }
+
   var collections = [QQSection:[QQPage.Item]]()
   var errors = Set<QQSection>()
   var loading = Set<QQSection>()
@@ -360,7 +426,7 @@ extension QQCatalog {
   }
 
   func sync(_ section: QQSection, force: Bool, fetch: (Int) async throws -> QQPage) async {
-    guard !loading.contains(section), force || errors.contains(section) || collections[section] == nil else { return }
+    guard !loading.contains(section), force || errors.contains(section) || collections[section] == nil || (section == .singers && partialSingers) else { return }
     loading.insert(section)
     errors.remove(section)
     defer { loading.remove(section) }
@@ -403,6 +469,10 @@ extension QQCatalog {
         if case .album = section { songs = AlbumDisc.ordered(songs) }
         indexed[section] = OnlineCatalog.shared.songs(for:songs)
       default:
+        if section == .singers {
+          partialSingers = false
+          singerStates.removeAll()
+        }
         collections[section] = items
         if [.created,.saved,.albums].contains(section) {
           let keep = Set(indexSources.map(\.id))

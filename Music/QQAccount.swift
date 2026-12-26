@@ -65,7 +65,7 @@ final class QQRedirectPolicy: NSObject, URLSessionTaskDelegate {
   private static let callback = "https://y.qq.com/portal/wx_redirect.html"
   private static let ref = "https://xui.ptlogin2.qq.com/"
   private static var stamp: String { String(Int64(Date.now.timeIntervalSince1970 * 1000)) }
-  private static func token(_ value: String, seed: UInt32 = 0) -> String {
+  static func token(_ value: String, seed: UInt32 = 0) -> String {
     String(value.utf8.reduce(seed) { ($0 &* 33 &+ UInt32($1)) & 0x7fffffff })
   }
 

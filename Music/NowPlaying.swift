@@ -81,8 +81,8 @@ struct NowPlaying: View {
           }.lineLimit(1).contentTransition(.opacity)
             .animation(reduce ? nil : .smooth(duration: 0.28), value: player.current.id)
           Spacer()
-          let saving = player.current.remote.map { player.qqLibrary.pending.contains($0.id) } ?? false
-          Button("喜欢", systemImage: player.favorite ? "heart.fill" : "heart") { player.like() }
+          let saving = player.savingLike(player.current)
+          FavoriteControl(song:player.current,label:"喜欢",icon:player.favorite ? "heart.fill" : "heart")
             .disabled(saving).opacity(saving ? 0.35 : 1)
             .overlay { if saving { ProgressView().controlSize(.small) } }
             .accessibilityValue(saving ? "正在同步" : player.favorite ? "已喜欢" : "未喜欢")
@@ -101,8 +101,7 @@ struct NowPlaying: View {
             }
             Button("下一首", systemImage: "forward.fill") { player.move(1) }
             Button("播放队列", systemImage: "list.bullet") { panel = 3 }
-            if (player.current.platform == .qq && player.musicAccounts?.qqSession != nil) ||
-                (player.current.platform == .cloud && player.cloud.account != nil) {
+            if player.musicAccounts?.qqSession != nil || player.cloud.account != nil {
               Button("添加到歌单",systemImage:"text.badge.plus") { addingSong = player.current }
             }
             QQTrackLinks(track:player.current.remote) { detailItem = $0 }

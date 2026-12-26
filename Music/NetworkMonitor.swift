@@ -5,6 +5,7 @@ import Observation
 @MainActor @Observable final class NetworkMonitor {
   static let shared = NetworkMonitor()
   private(set) var connected = true
+  private(set) var recovery = 0
   /// Cellular, personal hotspot or a connection marked as metered.
   private(set) var expensive = false
   private(set) var constrained = false
@@ -38,6 +39,6 @@ import Observation
     self.expensive = expensive
     self.constrained = constrained
     if costChanged { onCostChange?() }
-    if back { onRestore?() }
+    if back { recovery += 1; onRestore?() }
   }
 }

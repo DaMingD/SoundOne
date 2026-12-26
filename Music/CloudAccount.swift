@@ -146,13 +146,16 @@ struct AccountAvatar: View {
 struct RemoteImage: View {
   let url: URL
   var size = 300
-  @State private var image: UIImage?
+  private struct Request: Equatable { let url:URL; let size:Int; let recovery:Int }
+  @State private var loaded: (url:URL,size:Int,image:UIImage)?
   var body: some View {
     Group {
-      if let image { Image(uiImage: image).resizable().scaledToFill().transition(.opacity) }
+      if let loaded, loaded.url == url { Image(uiImage:loaded.image).resizable().scaledToFill().transition(.opacity) }
       else { Color.clear }
-    }.task(id: url) {
-      image = await OnlineCatalog.image(url, size: size)
+    }.task(id:Request(url:url,size:size,recovery:NetworkMonitor.shared.recovery)) {
+      if let loaded, loaded.url == url, loaded.size >= size { return }
+      guard let image = await OnlineCatalog.image(url,size:size), !Task.isCancelled else { return }
+      loaded = (url,size,image)
     }
   }
 }

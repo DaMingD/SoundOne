@@ -9,6 +9,7 @@ enum LoginIssue: LocalizedError {
   var errorDescription: String? {
     switch self {
     case .http(let code): return "请求失败（HTTP \(code)）"
+    case .server(8821): return "网易云未完成登录验证（8821），请在官方登录页继续验证"
     case .server(let code) where (-462 ... -460).contains(code):
       return "网易云暂时拒绝了这次请求（\(code)），请稍后再试"
     case .server(let code): return "网易云返回状态码 \(code)"
@@ -198,6 +199,27 @@ let loginLog = Logger(subsystem: "dev.daming.MusicStudio", category: "CloudLogin
     let code = try JSONDecoder().decode(Reply.self, from: bytes).code
     if code != 801 { loginLog.info("poll status \(code, privacy: .public)") }
     return try QRState(code: code)
+  }
+
+  // A failed poll may arrive after the browser received a session. A cookie alone
+  // is insufficient: require a matching account response in this isolated store.
+  func checkedStatus(_ key: String) async throws -> QRState {
+    try await Self.checkedStatus(poll:{ try await self.status(key) }, verified:{
+      guard await self.hasSession() else { return false }
+      return (try? await self.identity()) != nil
+    })
+  }
+
+  static func checkedStatus(poll:() async throws -> QRState, verified:() async -> Bool) async throws -> QRState {
+    do { return try await poll() }
+    catch {
+      guard !(error is CancellationError) else { throw error }
+      try Task.checkCancellation()
+      let valid = await verified()
+      try Task.checkCancellation()
+      guard valid else { throw error }
+      return .confirmed
+    }
   }
 
   static func decodeIdentity(_ bytes: Data) throws -> MusicAccount {

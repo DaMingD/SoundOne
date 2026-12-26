@@ -30,6 +30,7 @@ struct PreviewApp: App {
           player.cloud.attach(accounts)
           if accounts.qqSession == nil, let owner = accounts.savedQQOwner() {
             DownloadCenter.qq.use(account:owner, offlineOnly:true)
+            player.activity.useQQ(account:owner)
           }
           async let restore: Void = accounts.restoreQQ()
           await player.cloud.refresh()

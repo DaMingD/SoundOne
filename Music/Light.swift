@@ -10,6 +10,7 @@ struct CoverLight: View {
   private struct Request: Equatable {
     let id: Int
     let active: Bool
+    let recovery: Int
   }
   // NSCache can be purged while the phone is locked. Retain only the visible
   // artwork and, briefly, the image fading out during a track transition.
@@ -83,7 +84,7 @@ struct CoverLight: View {
           }
         }
     }.ignoresSafeArea().allowsHitTesting(false)
-    .task(id: Request(id: id, active: phase == .active)) {
+    .task(id: Request(id:id,active:phase == .active,recovery:NetworkMonitor.shared.recovery)) {
       guard phase == .active, loaded?.id != id else { return }
       if let image = OnlineCatalog.cachedImage(id) {
         loaded = (id, image)

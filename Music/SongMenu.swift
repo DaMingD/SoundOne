@@ -59,8 +59,8 @@ private struct SongActions: ViewModifier {
     let track = song.remote
     let liked = player.isLiked(song)
     Section {
-      Button(liked ? "取消喜欢" : "喜欢", systemImage: liked ? "heart.slash" : "heart") { player.like(song) }
-      if (song.platform == .cloud && cloud.account != nil) || (song.platform == .qq && player.musicAccounts?.qqSession != nil) {
+      FavoriteControl(song:song, label:liked ? "取消喜欢" : "喜欢", icon:liked ? "heart.slash" : "heart")
+      if cloud.account != nil || player.musicAccounts?.qqSession != nil {
         Button("添加到歌单", systemImage: "text.badge.plus") { sheet = .addToList }
       }
     }
@@ -204,32 +204,152 @@ enum QualityLevel {
   }
 }
 
-/// Picks one of the account's own playlists, or makes a new one, and adds the songs.
+struct FavoriteControl: View {
+  let song: Song
+  let label: String
+  let icon: String
+  @Environment(Player.self) private var player
+
+  var body: some View {
+    let sources = player.likedSources(song)
+    let saving = player.savingLike(song)
+    Group {
+      if sources.count > 1 {
+        Menu {
+          ForEach(sources) { source in
+            Button("取消喜欢 · " + source.source, role:.destructive) {
+              guard player.likedSources(song).contains(where:{ $0.id == source.id }) else { return }
+              player.toggleSourceLike(source)
+            }
+          }
+        } label: { Label(label,systemImage:icon) }
+      } else {
+        Button(label, systemImage:icon) { player.like(song) }
+      }
+    }.disabled(saving)
+  }
+}
+
+/// An explicit preview before a cross-service add. Only public song metadata is queried.
+struct PlaylistMatch {
+  var tracks = [Song]()
+  var unmatched = [Song]()
+  var duplicates = 0
+  var interrupted = false
+
+  @MainActor static func build(_ songs:[Song], target:MusicPlatform,
+    progress:(Int) -> Void, search:(MusicTrack) async throws -> [MusicTrack]) async throws -> Self {
+    var output = Self()
+    var seen = Set<Int>()
+    var checked = Set<Int>()
+    for (index,song) in songs.enumerated() {
+      try Task.checkCancellation()
+      progress(index+1)
+      guard checked.insert(song.id).inserted else { output.duplicates += 1; continue }
+      var choice = song.platform == target ? song : song.recordingPeer
+      if choice == nil, let track = song.remote, !output.interrupted {
+        do {
+          let candidates = try await search(track)
+          try Task.checkCancellation()
+          let hits = candidates.filter { $0.id.platform == target && UnifiedSearch.sameRecording(track,$0) }
+          if Set(hits.map(\.id)).count == 1, let hit = hits.first {
+            choice = OnlineCatalog.shared.song(for:hit)
+          }
+        } catch {
+          if error is CancellationError || Task.isCancelled { throw CancellationError() }
+          // Do not send a long sequence of requests after a refusal or outage.
+          output.interrupted = true
+        }
+      }
+      guard let choice, choice.platform == target else { output.unmatched.append(song); continue }
+      if seen.insert(choice.id).inserted { output.tracks.append(choice) }
+      else { output.duplicates += 1 }
+    }
+    return output
+  }
+}
+
 struct AddToPlaylist: View {
   let songs: [Song]
   @Environment(Player.self) private var player
   @Environment(CloudConnection.self) private var cloud
   @Environment(\.dismiss) private var dismiss
-  @State private var source: MusicPlatform?
+  @State private var target: MusicPlatform?
+  @State private var preview: PlaylistMatch?
+  @State private var selected: [Song]?
+  @State private var progress = 0
+
   var body: some View {
-    let net = songs.filter { $0.platform == .cloud }
-    let qq = songs.filter { $0.platform == .qq }
+    let platforms = PlaylistTargets.available(songs,cloud:cloud.account != nil,qq:player.musicAccounts?.qqSession != nil)
     Group {
-      if !net.isEmpty && !qq.isEmpty && source == nil {
-        List {
-          Section("每次只添加所选平台的歌曲") {
-            Button("网易云音乐 · \(net.count) 首") { source = .cloud }.disabled(cloud.account == nil)
-            Button("QQ 音乐 · \(qq.count) 首") { source = .qq }.disabled(player.musicAccounts?.qqSession == nil)
-          }
-        }.navigationTitle("选择歌单平台").toolbar { Button("取消") { dismiss() } }
-      } else if net.isEmpty || source == .qq {
-        QQPlaylistEditor(songs:qq)
+      if let selected, let target, platforms.contains(target) {
+        picker(target,selected)
+      } else if platforms.count == 1, let only = platforms.first, songs.allSatisfy({ $0.platform == only }) {
+        picker(only,LibrarySongs.playlistTracks(songs,for:only))
+      } else if platforms.isEmpty {
+        ContentUnavailableView("没有可添加的歌曲",systemImage:"music.note.list",
+          description:Text("请先登录对应账号。"))
+          .toolbar { Button("关闭") { dismiss() } }
       } else {
-        CloudPlaylistPicker(songs:net)
+        List {
+          if let preview {
+            Section {
+              Button("选择歌单 · \(preview.tracks.count) 首") { selected = preview.tracks }
+                .disabled(preview.tracks.isEmpty)
+              if preview.duplicates > 0 { Text("已合并 \(preview.duplicates) 首重复歌曲") }
+              if preview.interrupted { Text("查询中断，部分歌曲尚未匹配。").foregroundStyle(.secondary) }
+              Button("重新选择") { target = nil; self.preview = nil }
+            }
+            if !preview.unmatched.isEmpty {
+              Section("将跳过 · \(preview.unmatched.count) 首") {
+                ForEach(preview.unmatched) { song in Text(song.title + " · " + song.artist).lineLimit(1) }
+              }
+            }
+            Section("将添加的歌曲") {
+              ForEach(preview.tracks) { song in Text(song.title + " · " + song.artist).lineLimit(1) }
+            }
+          } else if target != nil {
+            ProgressView(value:Double(progress),total:Double(max(1,songs.count))) {
+              Text("正在匹配歌曲 · \(progress) / \(songs.count)")
+            }.tint(.pink)
+          } else {
+            Section {
+              ForEach(MusicPlatform.allCases.filter { platforms.contains($0) }) { platform in
+                Button {
+                  if songs.allSatisfy({ $0.platform == platform }) {
+                    selected = LibrarySongs.playlistTracks(songs,for:platform)
+                  }
+                  progress = 0
+                  target = platform
+                } label: {
+                  LabeledContent(platform.displayName,value:"已匹配 \(LibrarySongs.playlistTracks(songs,for:platform).count) 首")
+                }
+              }
+            } footer: {
+              Text("选择目标账号后查找同一录音。跨平台添加前可预览结果，原歌单保留。")
+            }
+          }
+        }
+        .navigationTitle(target?.displayName ?? "选择歌单平台")
+        .toolbar { Button("取消") { dismiss() } }
+        .task(id:target) {
+          guard let target, selected == nil, preview == nil else { return }
+          let result = try? await PlaylistMatch.build(songs,target:target,progress:{ progress = $0 }) { track in
+            let term = track.title + " " + track.artist
+            if target == .qq { return try await QQCatalog().searchPage(term,offset:0).songs }
+            return try await cloud.service.searchPage(term,.songs,offset:0).songs
+          }
+          if !Task.isCancelled { preview = result }
+        }
       }
     }
-    .onChange(of:cloud.account?.userID) { if !net.isEmpty { dismiss() } }
-    .onChange(of:ObjectIdentifier(player.qqLibrary)) { if !qq.isEmpty { dismiss() } }
+    .onChange(of:cloud.account?.userID) { dismiss() }
+    .onChange(of:ObjectIdentifier(player.qqLibrary)) { dismiss() }
+  }
+
+  @ViewBuilder private func picker(_ platform:MusicPlatform,_ items:[Song]) -> some View {
+    if platform == .qq { QQPlaylistEditor(songs:items) }
+    else { CloudPlaylistPicker(songs:items) }
   }
 }
 
@@ -333,9 +453,14 @@ struct CreatePlaylist: View {
 /// Every detail NetEase gave for a song.
 struct SongInfo: View {
   let song: Song
+  @Environment(Player.self) private var player
+  @State private var detail: MusicTrack?
+  @State private var other: MusicTrack?
   @Environment(\.dismiss) private var dismiss
   var body: some View {
-    let t = song.remote
+    let t = detail ?? song.remote
+    let sameAlbum = ArtistCatalog.key(t?.album ?? "") == ArtistCatalog.key(other?.album ?? "") && t?.album != nil
+    let release = sameAlbum ? other : nil
     List {
       Section {
         HStack(spacing: 14) {
@@ -348,17 +473,45 @@ struct SongInfo: View {
         }
       }
       Section("歌曲") {
-        LabeledContent("艺人", value: t?.artists?.map(\.name).joined(separator: " / ") ?? song.artist)
-        if let album = t?.album { LabeledContent("专辑", value: album) }
-        if let n = t?.trackNumber {
-          LabeledContent("曲目", value: (t?.disc.map { "CD\($0) · " } ?? "") + "第 \(n) 首")
+        if let people = t?.artists ?? other?.artists, !people.isEmpty {
+          ForEach(people,id:\.self) { person in
+            if let id = person.id, id > 0 {
+              NavigationLink { CloudArtistView(artist:CloudArtist(id:id,name:person.name)) } label: {
+                LabeledContent("艺人",value:person.name)
+              }
+            } else if let mid = person.qqMID {
+              NavigationLink { QQDestination(item:.artist(mid,person.name)) } label: {
+                LabeledContent("艺人",value:person.name)
+              }
+            } else { LabeledContent("艺人",value:person.name) }
+          }
+        } else { LabeledContent("艺人",value:song.artist) }
+        if let album = t?.album ?? other?.album {
+          if let id = t?.albumID ?? release?.albumID, id > 0 {
+            NavigationLink { CloudAlbumView(album:CloudAlbum(id:id,name:album,picUrl:t?.artwork?.absoluteString)) } label: {
+              LabeledContent("专辑",value:album)
+            }
+          } else if let mid = t?.qqAlbumMID ?? release?.qqAlbumMID {
+            NavigationLink { QQDestination(item:.album(mid,album)) } label: { LabeledContent("专辑",value:album) }
+          } else { LabeledContent("专辑", value:album) }
         }
-        if let date = t?.released { LabeledContent("发行", value: date.formatted(date: .long, time: .omitted)) }
-        if let ms = t?.durationMS { LabeledContent("时长", value: String(format: "%d:%02d", ms / 60000, ms / 1000 % 60)) }
+        if let n = t?.trackNumber ?? release?.trackNumber {
+          LabeledContent("曲目", value: ((t?.disc ?? release?.disc).map { "CD\($0) · " } ?? "") + "第 \(n) 首")
+        }
+        if let date = t?.released ?? release?.released { LabeledContent("发行", value: date.formatted(date: .long, time: .omitted)) }
+        if let ms = t?.durationMS ?? other?.durationMS { LabeledContent("时长", value: String(format: "%d:%02d", ms / 60000, ms / 1000 % 60)) }
         if let alias = t?.aliases, !alias.isEmpty { LabeledContent("别名", value: alias.joined(separator: "、")) }
-        if let genre = t?.genre { LabeledContent("类型", value: genre) }
+        if let genre = t?.genre ?? other?.genre { LabeledContent("类型", value: genre) }
       }
       SongCredits(song: song)
+      if let other {
+        Section("同一录音的其他音源") {
+          LabeledContent(other.id.platform.displayName,value:other.maxLevel.map(QualityLevel.label) ?? "音质待确认")
+          if let reason = other.unplayable { LabeledContent("播放",value:reason) }
+          else if other.id.platform == .qq && player.musicAccounts?.qqSession == nil { Text("登录后播放").foregroundStyle(.secondary) }
+          if !sameAlbum, let name = other.album { LabeledContent("收录专辑",value:name) }
+        }
+      }
       Section("音源") {
         LabeledContent("平台", value: song.source)
         if let level = t?.maxLevel { LabeledContent("最高音质", value: QualityLevel.label(level)) }
@@ -369,6 +522,32 @@ struct SongInfo: View {
       }
     }.navigationTitle("歌曲信息").navigationBarTitleDisplayMode(.inline)
       .toolbar { Button("完成") { dismiss() } }
+      .task(id:song.id) {
+        detail = nil
+        other = nil
+        guard var track = song.remote else { return }
+        if track.artists == nil || track.album == nil || track.durationMS == nil,
+           let full = try? await player.trackServices.detail(track.id), !Task.isCancelled {
+          track = full.merged(over:track)
+          detail = track
+        }
+        if let id = song.alternateID ?? (player.current.id == song.id ? player.replacedSourceID : nil),
+           let match = Song.find(id)?.remote, UnifiedSearch.sameRecording(track,match) {
+          other = match
+          return
+        }
+        let results: [MusicTrack]
+        do {
+          if track.id.platform == .qq {
+            results = try await player.cloud.service.searchPage(track.title + " " + track.artist,.songs,offset:0,limit:8).songs
+          } else {
+            results = try await QQCatalog().searchPage(track.title + " " + track.artist,offset:0).songs
+          }
+        } catch { return }
+        guard !Task.isCancelled else { return }
+        let hits = results.filter { UnifiedSearch.sameRecording(track,$0) }
+        other = hits.first { $0.album == track.album } ?? hits.first
+      }
   }
 }
 

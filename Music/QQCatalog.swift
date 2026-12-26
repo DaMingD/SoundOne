@@ -223,6 +223,14 @@ extension QQCatalog {
     let favoriteWrite = module == "music.musicasset.PlaylistDetailWrite" && params["dirId"] as? Int == 201
     let requestKey = favoriteWrite ? "req_0" : "req"
     var context: [String:Any] = comm
+    if module == "Concern.ConcernSystemServer" {
+      let token = Int(QQAccountService.token(account.key, seed:5381)) ?? 5381
+      context["ct"] = 20
+      context["cv"] = 2276
+      context["platform"] = "wk_v17"
+      context["g_tk"] = token
+      context["g_tk_new_20200303"] = token
+    }
     if favoriteWrite {
       context = ["ct":11, "cv":14090008, "v":14090008, "chid":"10003505",
                  "tmeAppID":"qqmusic", "format":"json", "qq":account.user, "authst":account.key,

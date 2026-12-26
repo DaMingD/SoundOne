@@ -115,7 +115,7 @@ struct Browse: View {
                             Text(song.artist).font(.subheadline).foregroundStyle(.secondary)
                           }.lineLimit(1)
                           Spacer()
-                          if player.favorites.contains(song.id) {
+                          if player.isLiked(song) {
                             Image(systemName: "heart.fill").font(.caption).foregroundStyle(.pink)
                           }
                         }.frame(minHeight: 56).contentShape(Rectangle())

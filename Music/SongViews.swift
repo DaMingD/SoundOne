@@ -4,6 +4,7 @@ struct Artwork: View {
   var id: Int
   var radius: CGFloat = 12
   var thumbnail = false
+  private struct Request: Equatable { let id:Int; let thumbnail:Bool; let recovery:Int }
   @State private var loaded: (id: Int, image: UIImage)?
   var body: some View {
     let image = loaded?.id == id ? loaded?.image : OnlineCatalog.cachedImage(id)
@@ -18,7 +19,7 @@ struct Artwork: View {
         }
       }
       .clipShape(.rect(cornerRadius: radius))
-      .task(id: id) {
+      .task(id: Request(id:id,thumbnail:thumbnail,recovery:NetworkMonitor.shared.recovery)) {
         if let hit = OnlineCatalog.cachedImage(id) {
           loaded = (id, hit)
           return
@@ -26,7 +27,10 @@ struct Artwork: View {
         // Keep the list thumbnail visible while the full cover loads.
         if !thumbnail, let preview = OnlineCatalog.shared.thumbnailPreview(id) {
           loaded = (id,preview)
-        } else { loaded = nil }
+        } else if !thumbnail, let url = OnlineCatalog.shared.track(id)?.artwork,
+                  let preview = await OnlineCatalog.cachedPreview(url), !Task.isCancelled {
+          loaded = (id,preview)
+        } else if !Task.isCancelled && loaded?.id != id { loaded = nil }
         // Online details may still be on their way; look again a few times.
         for attempt in 0..<(id < 0 ? 4 : 1) {
           if attempt > 0 {
@@ -100,7 +104,9 @@ struct SongRow: View {
             RankChange(change: rankChange)
           }.frame(width: 28)
         }
-        Artwork(id: song.id, radius: 7, thumbnail: true).frame(width: 51, height: 51)
+        if trackIndex == nil {
+          Artwork(id: song.id, radius: 7, thumbnail: true).frame(width: 51, height: 51)
+        }
         VStack(alignment: .leading, spacing: 3) {
           Text(song.title).font(.body.weight(.medium))
             .foregroundStyle(track?.unplayable != nil ? Color.secondary : (player.current == song ? .pink : .primary))
@@ -118,7 +124,7 @@ struct SongRow: View {
         } else {
           Text(song.sampleLength).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }
-      }.contentShape(Rectangle())
+      }.frame(minHeight:44).contentShape(Rectangle())
     }.buttonStyle(.plain).accessibilityIdentifier("song-\(song.id)")
       .songActions(song, context: context)
   }

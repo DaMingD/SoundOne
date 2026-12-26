@@ -620,12 +620,12 @@ enum UnifiedSearch {
     var alternate: MusicTrack?
   }
 
-  private static func key(_ value: String) -> String {
+  nonisolated static func key(_ value: String) -> String {
     value.folding(options:[.widthInsensitive, .caseInsensitive], locale:Locale(identifier:"en_US_POSIX"))
       .filter { !$0.isWhitespace }
   }
 
-  static func sameRecording(_ a: MusicTrack, _ b: MusicTrack) -> Bool {
+  nonisolated static func sameRecording(_ a: MusicTrack, _ b: MusicTrack) -> Bool {
     guard a.id.platform != b.id.platform, !key(a.title).isEmpty, key(a.title) == key(b.title) else { return false }
     func artists(_ track: MusicTrack) -> [String] {
       (track.artists?.map(\.name) ?? [track.artist]).map(key).filter { !$0.isEmpty }.sorted()
@@ -728,6 +728,7 @@ struct UnifiedSongs: View {
   @Environment(MusicAccounts.self) private var accounts
   @State private var presentLogin = false
   @Binding var source: MusicPlatform?
+  var albumOrder: [MusicTrack]? = nil
   @State private var selections = [TrackID:TrackID]()
   @State private var groups = [UnifiedSearch.Match]()
 
@@ -735,6 +736,23 @@ struct UnifiedSongs: View {
     let id: TrackID
     let song: Song
     let choices: [MusicTrack]
+  }
+
+  private struct DiscPosition {
+    let name:String
+    let index:Int
+    let first:Bool
+  }
+  private func orderedDiscs(_ rows:[Row],metadata:[TrackID:MusicTrack]) -> [TrackID:DiscPosition] {
+    guard !metadata.isEmpty else { return [:] }
+    var counts = [String:Int]()
+    var result = [TrackID:DiscPosition]()
+    for row in rows {
+      let name = AlbumDisc.key(metadata[row.id]?.disc)
+      counts[name,default:0] += 1
+      result[row.id] = DiscPosition(name:name,index:metadata[row.id]?.trackNumber ?? counts[name] ?? 1,first:counts[name] == 1)
+    }
+    return result
   }
 
   private func availableOffline(_ song: Song) -> Bool {
@@ -770,15 +788,31 @@ struct UnifiedSongs: View {
     let queue = list.map(\.song).filter {
       ((!guest || $0.platform != .qq) && $0.remote?.unplayable == nil) || availableOffline($0)
     }
+    let metadata = Dictionary((albumOrder ?? []).map { ($0.id,$0) },uniquingKeysWith:{ a,_ in a })
+    let discs = orderedDiscs(list,metadata:metadata)
     VStack(alignment:.leading, spacing:8) {
       if hqOnly && list.isEmpty { Text("当前结果中没有无损或 Hi-Res 歌曲").font(.footnote).foregroundStyle(.secondary) }
-      if queue.count > 1 { PlayAllBar(songs:queue, playTitle:"播放全部").simultaneousGesture(TapGesture().onEnded { commit() }) }
+      if !queue.isEmpty && (queue.count > 1 || albumOrder != nil) {
+        PlayAllBar(songs:queue, playTitle:albumOrder == nil ? "播放全部" : "顺序播放", orderedAlbum:albumOrder != nil).simultaneousGesture(TapGesture().onEnded { commit() }) }
       LazyVStack(spacing:0) {
         ForEach(list) { row in
+          if let disc = discs[row.id], disc.first, discs.values.contains(where:{ $0.name != disc.name }) {
+            HStack {
+              Text("CD " + disc.name).font(.headline)
+              Spacer()
+              Button("播放本碟",systemImage:"play.circle.fill") {
+                let ids = Set(list.filter { discs[$0.id]?.name == disc.name }.map { $0.song.id })
+                let tracks = queue.filter { ids.contains($0.id) }
+                guard let first = tracks.first else { return }
+                player.setMode(.sequence)
+                player.select(first,in:tracks,from:"CD " + disc.name)
+              }.font(.subheadline)
+            }
+          }
           HStack(spacing:6) {
             let needsLogin = guest && row.song.platform == .qq && !availableOffline(row.song)
             let blocked = availableOffline(row.song) ? nil : row.song.remote?.unplayable
-            SongRow(song:row.song, queue:queue, loginAction:needsLogin ? { presentLogin = true } : blocked.map { reason in
+            SongRow(song:row.song, queue:queue, trackIndex:discs[row.id]?.index, loginAction:needsLogin ? { presentLogin = true } : blocked.map { reason in
               { player.show(reason.isEmpty ? "当前音源暂不可播放，请尝试其他版本" : reason) }
             })
               .simultaneousGesture(TapGesture().onEnded { commit() })
@@ -808,7 +842,7 @@ struct UnifiedSongs: View {
                 .accessibilityLabel("登录后播放")
             }
           }.padding(.vertical,6)
-          if row.id != list.last?.id { Divider().padding(.leading,64) }
+          if row.id != list.last?.id { Divider().padding(.leading,albumOrder == nil ? 64 : 36) }
         }
       }
     }
@@ -818,7 +852,11 @@ struct UnifiedSongs: View {
       if let term { groups = UnifiedSearch.matches(tracks,term:term) }
       else {
         _ = OnlineCatalog.shared.songs(for:tracks)
-        groups = UnifiedSearch.grouped(tracks)
+        let matched = UnifiedSearch.grouped(tracks)
+        if let albumOrder {
+          let ids = Set(albumOrder.map(\.id))
+          groups = matched.filter { ids.contains($0.primary.id) }
+        } else { groups = matched }
       }
     }
   }

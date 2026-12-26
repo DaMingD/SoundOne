@@ -305,7 +305,7 @@ struct CloudLogin: View {
       }.frame(maxWidth: 244, maxHeight: 244).aspectRatio(1, contentMode: .fit)
       Text(message).font(.headline).multilineTextAlignment(.center)
       if failed {
-        if verifyOnly {
+        if verifyOnly && !blocked {
           Button("重新验证账号") { attempt += 1 }.buttonStyle(.borderedProminent)
         }
         if useWeb {
@@ -314,7 +314,9 @@ struct CloudLogin: View {
           Button("改用手机号登录") { switchMode(web: true) }.buttonStyle(.borderedProminent)
             .accessibilityIdentifier("cloudUseWeb")
         }
-        Button(useWeb ? "重新打开登录页" : "刷新二维码") { switchMode(web: useWeb) }.buttonStyle(.bordered)
+        if useWeb || !blocked {
+          Button(useWeb ? "重新打开登录页" : "刷新二维码") { switchMode(web: useWeb) }.buttonStyle(.bordered)
+        }
       }
       Spacer()
       if !useWeb && !verifyOnly && !blocked {
@@ -343,6 +345,12 @@ struct CloudLogin: View {
             stage = "获取二维码"
             message = "正在获取二维码"
             candidate.start()
+            #if DEBUG
+            let env = ProcessInfo.processInfo.environment
+            if env["MUSIC_TEST_SUITE"]?.hasPrefix("MusicUITest.") == true && env["TEST_QR_BLOCKED"] == "1" {
+              throw LoginIssue.server(8821)
+            }
+            #endif
             let key = try await candidate.challenge()
             try Task.checkCancellation()
             qr = try makeQR(key)
@@ -391,7 +399,7 @@ struct CloudLogin: View {
             message = "登录页已超时，请重新打开登录页"
           } else if case LoginIssue.server(8821) = error {
             blocked = true
-            message = "网易云要求进行安全验证，扫码登录暂时无法完成。\n请改用网页登录，在网易云官方页面完成验证。"
+            message = useWeb ? "网易云未完成验证（8821），请重新打开官方登录页。" : "网易云未确认扫码登录（8821），请改用手机号在官方页面完成验证。"
           } else {
             message = "\(stage)失败：\(reason)"
           }
@@ -432,12 +440,9 @@ struct CloudLogin: View {
       try await Task.sleep(for: .seconds(2))
       let status: QRState
       do {
-        status = try await candidate.status(key)
+        status = try await candidate.checkedStatus(key)
         interruptions = 0
       } catch {
-        try Task.checkCancellation()
-        // A confirmation may have installed a valid session before the poll failed.
-        if (try? await candidate.identity()) != nil { return }
         try Task.checkCancellation()
         if case LoginIssue.server = error { throw error }
         if case LoginIssue.http(let code) = error, (400...499).contains(code) { throw error }

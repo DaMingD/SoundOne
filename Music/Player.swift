@@ -38,9 +38,20 @@ struct Song: Identifiable, Hashable {
     searches = UserDefaults.musicPreferences.stringArray(forKey: "searchTerms") ?? []
   }
   private func key(_ base: String) -> String { owner == "guest" ? base : base + "." + owner }
-  /// Switches history to another account, keeping each account's records apart.
+  // Keep the existing NetEase history when both accounts are connected.
+  // QQ-only sessions must never write their searches or plays to the guest shelf.
+  @ObservationIgnored private var cloudOwner: String?
+  @ObservationIgnored private var qqOwner: String?
   func use(account: String?) {
-    let next = account ?? "guest"
+    cloudOwner = account
+    switchHistory()
+  }
+  func useQQ(account: String?) {
+    qqOwner = account
+    switchHistory()
+  }
+  private func switchHistory() {
+    let next = cloudOwner ?? qqOwner.map { "qq." + $0 } ?? "guest"
     guard next != owner else { return }
     flushStats()
     owner = next
@@ -79,19 +90,29 @@ struct Song: Identifiable, Hashable {
     statsDirty = false
     statsSaved = now
   }
-  var recent: [Song] { played.compactMap { Song.find($0) }.filter(\.isOnline) }
+  var recent: [Song] { LibrarySongs.mergedRecordings(played.compactMap { Song.find($0) }, preferPlayable:false) }
   var recentIDs: [Int] { played }
   func listen(_ song: Song) {
     guard played.first != song.id, !UserDefaults.standard.bool(forKey: "silentPreview") else {
       return
     }
-    played = [song.id] + played.filter { $0 != song.id }.prefix(Self.limit - 1)
+    let peer = song.recordingPeer
+    played = [song.id] + played.filter { $0 != song.id && $0 != peer?.id }.prefix(Self.limit - 1)
     if let track = song.remote {
-      stats.play(id: track.id.storageKey, title: song.title, artist: song.artist)
+      let key = track.id.storageKey
+      if let prior = peer?.remote?.id.storageKey, prior != key,
+         let count = stats.songPlays.removeValue(forKey:prior) {
+        stats.songPlays[key, default:0] += count
+        stats.titles[prior] = nil
+      }
+      stats.play(id:key, title:song.title, artist:song.artist)
       statsDirty = true
     }
   }
-  func forget(_ song: Song) { played.removeAll { $0 == song.id } }
+  func forget(_ song: Song) {
+    let peer = song.recordingPeer?.id
+    played.removeAll { $0 == song.id || $0 == peer }
+  }
   func clearPlays() { played = [] }
   func search(_ input: String) {
     let term = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -193,6 +214,7 @@ extension EnvironmentValues {
   private(set) var lyrics = [String]()
   private(set) var lyricTimes: [Double]?
   private(set) var streamMedia: PlaybackResource?
+  @ObservationIgnored private var detailTask: Task<Void,Never>?
   @ObservationIgnored private var lyricTask: Task<Void, Never>?
   /// What the current source actually delivers, for the quality badge.
   var qualityLabel: String {
@@ -229,7 +251,8 @@ extension EnvironmentValues {
     guard platform == .qq else { return }
     if usesQQRadio { restoreQueue(resume:false) }
     let qqUser = musicAccounts?.qqSession?.user
-    if current.platform == .qq { lyricTask?.cancel() }
+    activity.useQQ(account:qqUser)
+    if current.platform == .qq { lyricTask?.cancel(); detailTask?.cancel() }
     for slot in richOrder where OnlineCatalog.shared.track(slot)?.id.platform == .qq {
       richCache[slot] = nil
     }
@@ -241,7 +264,7 @@ extension EnvironmentValues {
       Task {
         guard state === qqLibrary else { return }
         await state.sync(.liked,catalog:qqCatalog)
-        if state === qqLibrary && current.platform == .qq { remote.refresh(self) }
+        if state === qqLibrary { remote.refresh(self) }
       }
     }
     for entry in recent where entry.song.platform == .qq { entry.deck.stop() }
@@ -315,14 +338,18 @@ extension EnvironmentValues {
   }
   /// Search hits can arrive without a cover. Fetch details once so artwork follows.
   private func fillDetails(_ song: Song) {
+    detailTask?.cancel()
     guard let track = song.remote, track.artwork == nil || (track.id.platform == .cloud && track.albumID == nil) || (track.id.platform == .qq && track.qqAlbumMID == nil) else { return }
     let service = trackServices
     let token = ownerRevision
-    Task {
-      guard token == ownerRevision, let full = try? await service.detail(track.id),
-        !Task.isCancelled, token == ownerRevision else { return }
+    detailTask = Task(priority:.utility) { [weak self] in
+      // A quick skip should spend the available connection on the new audio link.
+      do { try await Task.sleep(for:.milliseconds(180)) } catch { return }
+      guard self?.ownerRevision == token, self?.current.id == song.id,
+            let full = try? await service.detail(track.id),
+            !Task.isCancelled, let self, token == ownerRevision, current.id == song.id else { return }
       _ = OnlineCatalog.shared.song(for: full)
-      if self.current == song { self.remote.refresh(self, artwork: true) }
+      remote.refresh(self, artwork:true)
     }
   }
   /// Word timing, translation, romaji and credits for the current song, when NetEase has them.
@@ -635,11 +662,25 @@ extension EnvironmentValues {
   var favorites = Set<Int>() {
     didSet {
       if let shelf { prefs.set(Array(favorites), forKey: "liked." + shelf) }
-      if oldValue.contains(current.id) != favorites.contains(current.id) { remote.refresh(self) }
+      let slot = current.platform == .qq ? current.recordingPeer?.id : current.id
+      if let slot, oldValue.contains(slot) != favorites.contains(slot) { remote.refresh(self) }
     }
   }
   var favorite: Bool { isLiked(current) }
-  func isLiked(_ song: Song) -> Bool {
+  private var savingCloudLikes = Set<Int>()
+  func savingLike(_ song:Song) -> Bool {
+    [song,song.recordingPeer].compactMap { $0 }.contains { match in
+      if match.platform == .cloud { return savingCloudLikes.contains(match.id) }
+      return match.remote.map { qqLibrary.pending.contains($0.id) } ?? false
+    }
+  }
+  func likedSources(_ song:Song) -> [Song] {
+    [song, song.recordingPeer].compactMap { $0 }.filter { directlyLiked($0) }
+  }
+  func isLiked(_ song:Song) -> Bool {
+    directlyLiked(song) || song.recordingPeer.map(directlyLiked) == true
+  }
+  private func directlyLiked(_ song: Song) -> Bool {
     if song.platform == .qq { return song.remote.map { qqLibrary.liked.contains($0.id) } ?? false }
     return favorites.contains(song.id)
   }
@@ -933,6 +974,7 @@ extension EnvironmentValues {
   }
 
   private func stopAll() {
+    detailTask?.cancel()
     cancelRecovery()
     dropRecent()
     finishTransition(promote: false)
@@ -1378,7 +1420,7 @@ extension EnvironmentValues {
       guard playing else { return }
     }
     if advancing { failedInRow = 0 }
-    guard duration > 0, !deck.seeking else { return }
+    guard duration > 0, !deck.seeking, deck.resource != nil else { return }
     prepareNextIfNeeded()
     analyzeMix(deck)
     stepTransition()
@@ -1587,7 +1629,11 @@ extension EnvironmentValues {
   }
 
   func pathRestored() {
-    if current.isOnline { remote.refresh(self, artwork: true) }
+    if current.isOnline {
+      remote.refresh(self, artwork:true)
+      if lyricsFailed { retryLyrics() }
+      if current.remote?.artwork == nil { fillDetails(current) }
+    }
     if waitingForNetwork { networkRestored(); return }
     discardFailedPrefetch()
     guard playing, let deck else { return }
@@ -1836,6 +1882,7 @@ extension EnvironmentValues {
   func accountChanged() {
     save()
     ownerRevision += 1
+    savingCloudLikes.removeAll()
     lostPlayback = nil
     OnlineCatalog.releaseCoverMemory()
     releasePlaybackCaches()
@@ -1974,6 +2021,16 @@ extension EnvironmentValues {
 
   func like() { like(current) }
   func like(_ song: Song) {
+    let sources = likedSources(song)
+    guard sources.count < 2 else {
+      show("已在两个账号收藏，请在歌曲菜单中选择取消的账号")
+      return
+    }
+    toggleSourceLike(sources.first ?? song)
+  }
+
+  func toggleSourceLike(_ song: Song) {
+    guard !savingLike(song) else { return }
     if song.platform == .qq {
       guard musicAccounts?.qqSession != nil, let track = song.remote else { show("请先登录 QQ 音乐"); return }
       let state = qqLibrary
@@ -2022,8 +2079,10 @@ extension EnvironmentValues {
     // Online songs are liked on the NetEase account itself.
     guard song.platform == .cloud, song.isOnline, cloud.account != nil else { return }
     let token = ownerRevision
+    savingCloudLikes.insert(song.id)
     Task {
       guard token == ownerRevision else { return }
+      defer { if token == ownerRevision { savingCloudLikes.remove(song.id) } }
       let success = await cloud.setLiked(song, liking)
       guard token == ownerRevision else { return }
       if success {
@@ -2035,7 +2094,7 @@ extension EnvironmentValues {
     }
   }
   var likedSongs: [Song] {
-    Self.interleave(cloudLikedSongs,qqLibrary.favorites)
+    LibrarySongs.mergedRecordings(Self.interleave(cloudLikedSongs,qqLibrary.favorites))
   }
 
   static func interleave(_ first:[Song],_ second:[Song]) -> [Song] {

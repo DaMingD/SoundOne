@@ -602,6 +602,7 @@ extension WelcomeTests {
     let tabs = app.segmentedControls["qqArtistTabs"]
     XCTAssertTrue(tabs.waitForExistence(timeout:6))
     XCTAssertFalse(app.buttons["openQQ"].exists)
+    XCTAssertTrue(app.buttons["followArtist"].waitForExistence(timeout:8))
     snapshot("QQArtist",app)
     tabs.buttons["最新"].tap()
     tabs.buttons["专辑"].tap()
@@ -666,13 +667,21 @@ extension WelcomeTests {
     field.tap()
     field.typeText("南拳妈妈\n")
     let artist = app.buttons["artist-南拳妈妈"]
-    guard artist.waitForExistence(timeout:35) else { return XCTFail("未找到南拳妈妈") }
+    guard artist.waitForExistence(timeout:35) else { snapshot("歌手搜索失败",app); return XCTFail("未找到南拳妈妈") }
     artist.tap()
     let filter = app.buttons["artistSources"].firstMatch
-    guard filter.waitForExistence(timeout:40) else { return XCTFail("歌手页未合并") }
+    guard filter.waitForExistence(timeout:40) else { snapshot("歌手页未合并",app); return XCTFail("歌手页未合并") }
     let rain = app.buttons.matching(NSPredicate(format:"identifier BEGINSWITH 'song-' AND label CONTAINS '下雨天'")).firstMatch
     XCTAssertTrue(rain.waitForExistence(timeout:10))
     XCTAssertFalse(rain.label.contains("不可播"))
+    let follow = app.buttons["followArtist"]
+    XCTAssertTrue(follow.isHittable)
+    follow.tap()
+    XCTAssertTrue(app.buttons["登录 QQ 音乐"].waitForExistence(timeout:5))
+    XCTAssertTrue(app.buttons["登录网易云音乐"].exists)
+    if app.buttons["取消"].firstMatch.exists { app.buttons["取消"].firstMatch.tap() }
+    else { app.coordinate(withNormalizedOffset:CGVector(dx:0.1,dy:0.2)).tap() }
+    XCTAssertTrue(app.buttons["登录 QQ 音乐"].waitForNonExistence(timeout:5))
     snapshot("南拳妈妈热门",app)
     app.buttons["artistTab-全部歌曲"].tap()
     XCTAssertTrue(app.segmentedControls.buttons["最新"].waitForExistence(timeout:6))
@@ -680,5 +689,50 @@ extension WelcomeTests {
     XCTAssertFalse(rain.label.contains("不可播"))
     rain.tap()
     XCTAssertTrue(app.buttons["qqPhone"].waitForExistence(timeout:8))
+  }
+}
+
+extension WelcomeTests {
+  func testSongInfoAndFollowEntry() {
+    let app = launch()
+    app.buttons["skip"].tap()
+    app.tabBars.buttons.element(boundBy:4).tap()
+    let field = app.textFields["searchInput"]
+    field.tap()
+    field.typeText("十年\n")
+    let menu = app.buttons.matching(identifier:"searchSources").firstMatch
+    XCTAssertTrue(menu.waitForExistence(timeout:35))
+    let track = app.buttons.matching(NSPredicate(format:"identifier BEGINSWITH 'song-' AND label CONTAINS '十年'")).firstMatch
+    XCTAssertTrue(track.waitForExistence(timeout:10))
+    track.press(forDuration:0.8)
+    let info = app.buttons["歌曲信息"].firstMatch
+    XCTAssertTrue(info.waitForExistence(timeout:5))
+    info.tap()
+    XCTAssertTrue(app.navigationBars["歌曲信息"].waitForExistence(timeout:6))
+    let artist = app.buttons.matching(NSPredicate(format:"label CONTAINS '艺人' AND label CONTAINS '陈奕迅'")).firstMatch
+    XCTAssertTrue(artist.waitForExistence(timeout:10))
+    snapshot("歌曲信息",app)
+    artist.tap()
+    XCTAssertTrue(app.buttons["followArtist"].waitForExistence(timeout:8))
+  }
+}
+
+extension WelcomeTests {
+  func testCloudQRBlockedRecovery() {
+    let app = XCUIApplication()
+    app.launchEnvironment["MUSIC_TEST_SUITE"] = "MusicUITest." + UUID().uuidString
+    app.launchEnvironment["TEST_QR_BLOCKED"] = "1"
+    app.launchArguments = ["-AppleLanguages","(zh-Hans)","-AppleLocale","zh_CN"]
+    app.launch()
+    app.buttons["openCloud"].tap()
+    let qr = app.navigationBars.buttons["扫码登录"]
+    XCTAssertTrue(qr.waitForExistence(timeout:8))
+    qr.tap()
+    let web = app.buttons["cloudUseWeb"]
+    XCTAssertTrue(web.waitForExistence(timeout:6))
+    XCTAssertTrue(app.staticTexts.matching(NSPredicate(format:"label CONTAINS '8821'")).firstMatch.exists)
+    XCTAssertFalse(app.buttons["刷新二维码"].exists)
+    web.tap()
+    XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout:8))
   }
 }

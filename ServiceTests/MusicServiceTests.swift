@@ -1376,3 +1376,362 @@ extension MusicServiceTests {
     XCTAssertFalse(UnifiedSearch.sameRecording(cloud,qq))
   }
 }
+
+extension MusicServiceTests {
+  func testArtistFollowBothDirectionsAndAmbiguousWrite() async throws {
+    let session = QQSession(method:.wechat,user:"91",key:"fixture")
+    var catalog = QQCatalog(login:{session})
+    let singer = QQPage.Item.artist("abc123","演唱者")
+    let state = QQLibraryState()
+    state.collections[.singers] = []
+    var writes = [Int]()
+    var on = false
+    var timeout = false
+    var deny = false
+    catalog.testTransport = { request in
+      let json = try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(request.httpBody)) as? [String:Any])
+      let req = try XCTUnwrap(json["req"] as? [String:Any])
+      XCTAssertEqual(req["module"] as? String,"Concern.ConcernSystemServer")
+      let params = try XCTUnwrap(req["param"] as? [String:Any])
+      XCTAssertEqual(params["encrypt_singerid"] as? Int,1)
+      let data:[String:Any]
+      if req["method"] as? String == "cgi_concern_user_v2" {
+        let target = try XCTUnwrap(params["userinfo"] as? [String:Any])
+        XCTAssertEqual(target["userid"] as? String,"abc123")
+        XCTAssertEqual(target["usertype"] as? Int,1)
+        let op = try XCTUnwrap(params["opertype"] as? Int)
+        writes.append(op)
+        if !deny { on = op == 0 }
+        if timeout { throw URLError(.timedOut) }
+        data = ["code":deny ? 405 : 0]
+      } else {
+        XCTAssertEqual(req["method"] as? String,"cgi_qry_concern_status")
+        XCTAssertEqual(params["opertype"] as? Int,5)
+        data = ["map_singer_status":["abc123":on ? 1 : 0]]
+      }
+      return (try JSONSerialization.data(withJSONObject:["code":0,"req":["code":0,"data":data]]),
+              HTTPURLResponse(url:request.url!,statusCode:200,httpVersion:nil,headerFields:nil)!)
+    }
+    try await state.setSinger(singer,on:true,catalog:catalog)
+    XCTAssertEqual(state.collections[.singers]?.first?.id,singer.id)
+    XCTAssertEqual(state.follows(singer.id),true)
+    timeout = true
+    try await state.setSinger(singer,on:false,catalog:catalog)
+    XCTAssertEqual(state.follows(singer.id),false)
+    XCTAssertTrue(state.collections[.singers]?.isEmpty == true)
+    timeout = false
+    deny = true
+    do { try await state.setSinger(singer,on:true,catalog:catalog); XCTFail() }
+    catch QQCatalog.Failure.rejected(405) {}
+    XCTAssertEqual(writes,[0,1,0])
+    XCTAssertEqual(state.follows(singer.id),false)
+    XCTAssertTrue(state.pendingSingers.isEmpty)
+  }
+
+  func testSingerChangeDuringWriteNeverUsesNewAccount() async throws {
+    var login = QQSession(method:.qq,user:"91",key:"mock")
+    var catalog = QQCatalog(login:{login})
+    var calls = 0
+    catalog.testTransport = { request in
+      calls += 1
+      login = QQSession(method:.wechat,user:"92",key:"other")
+      return (Data(),HTTPURLResponse(url:request.url!,statusCode:200,httpVersion:nil,headerFields:nil)!)
+    }
+    do { try await catalog.followSinger("abc123",on:true); XCTFail() } catch is CancellationError {}
+    XCTAssertEqual(calls,1)
+  }
+
+  func testCloudArtistFollowFailureRestoresListAndExplainsTimeout() async {
+    let c = CloudCollections()
+    let artist = CloudArtist(id:97,name:"测试")
+    let ok = await c.toggle(.artist,97,to:true,send:{ throw URLError(.timedOut) },artist:artist)
+    XCTAssertFalse(ok)
+    XCTAssertTrue(c.artists.isEmpty)
+    XCTAssertFalse(c.isFollowing(97))
+    XCTAssertTrue(c.pendingArtists.isEmpty)
+    XCTAssertTrue(c.problem?.contains("关注") == true)
+    XCTAssertTrue(c.problem?.contains("超时") == true)
+  }
+
+  func testCloudRefusalPreservesArtistOrderAndMetadata() async {
+    let c = CloudCollections()
+    let saved = CloudArtist(id:97,name:"原有歌手",picUrl:"https://example.org/portrait")
+    let other = CloudArtist(id:98,name:"其他歌手")
+    for a in [saved,other] {
+      _ = await c.toggle(.artist,a.id,to:true,send:{},artist:a)
+    }
+    let ok = await c.toggle(.artist,97,to:false,send:{
+      XCTAssertTrue(c.pendingArtists.contains(97))
+      XCTAssertTrue(c.isFollowing(97))
+      XCTAssertEqual(c.artists,[other,saved])
+      throw LoginIssue.server(-460)
+    },artist:CloudArtist(id:97,name:"简略信息"))
+    XCTAssertFalse(ok)
+    XCTAssertEqual(c.artists,[other,saved])
+    XCTAssertTrue(c.isFollowing(97))
+    XCTAssertTrue(c.pendingArtists.isEmpty)
+    XCTAssertTrue(c.problem?.contains("-460") == true)
+  }
+
+  func testCloudPendingFollowCannotLeakToNewAccount() async {
+    let c = CloudCollections()
+    let a = CloudArtist(id:97,name:"测试")
+    let ok = await c.toggle(.artist,a.id,to:true,send:{
+      XCTAssertFalse(c.isFollowing(a.id))
+      XCTAssertTrue(c.artists.isEmpty)
+      c.reset()
+    },artist:a)
+    XCTAssertFalse(ok)
+    XCTAssertFalse(c.isFollowing(a.id))
+    XCTAssertTrue(c.artists.isEmpty)
+    XCTAssertTrue(c.pendingArtists.isEmpty)
+    XCTAssertNil(c.problem)
+  }
+
+  func testAlbumFusionKeepsEditionsAndOriginalOrder() throws {
+    var album = CloudAlbum(id:87,name:"The Album")
+    album.publishTime = 1704067200000
+    let other = [QQPage.Item.album("new","The Album",date:"2025-03-01"),
+                 .album("same","TheAlbum",date:"2024-01-01")]
+    let releases = ArtistCatalog.releases([album],other)
+    XCTAssertEqual(releases.count,2)
+    XCTAssertEqual(releases.first?.qq?.id,.album("new"))
+    XCTAssertEqual(releases.last?.cloud?.id,87)
+    XCTAssertEqual(releases.last?.qq?.id,.album("same"))
+    let primary = recording(.cloud)
+    let version = recording(.qq)
+    let matches = AlbumFusion.matched([primary],[version])
+    XCTAssertEqual(matches.map(\.id),[version.id])
+    XCTAssertTrue(AlbumFusion.matched([primary],[recording(.qq,title:"十年 Live")]).isEmpty)
+  }
+}
+
+extension MusicServiceTests {
+  func testCloudPollBlockedRequiresVerifiedIdentity() async throws {
+    for valid in [true,false] {
+      var count = 0
+      do {
+        let state = try await CloudBrowser.checkedStatus(poll:{ throw LoginIssue.server(8821) }, verified:{
+          count += 1
+          return valid
+        })
+        XCTAssertTrue(valid)
+        XCTAssertEqual(state,.confirmed)
+      } catch LoginIssue.server(8821) { XCTAssertFalse(valid) }
+      XCTAssertEqual(count,1)
+    }
+    let scanned = try await CloudBrowser.checkedStatus(poll:{ .scanned },verified:{ XCTFail(); return true })
+    XCTAssertEqual(scanned,.scanned)
+  }
+
+  func testArtistWebFollowRequiresAccountAndCSRF() throws {
+    let session = ["MUSIC_U":"test-only", "__csrf":"proof"]
+    for on in [true, false] {
+      let request = try CloudService.artistFollowForm(97, on:on, session:session)
+      XCTAssertEqual(request.path, on ? "/api/artist/sub" : "/api/artist/unsub")
+      XCTAssertEqual(request.form, ["artistId":"97","artistIds":"[97]","csrf_token":"proof"])
+    }
+    XCTAssertThrowsError(try CloudService.artistFollowForm(0, on:true, session:session))
+    for incomplete in [["MUSIC_U":"test-only"], ["__csrf":"proof"], ["MUSIC_U":"test-only","__csrf":""]] {
+      XCTAssertThrowsError(try CloudService.artistFollowForm(97, on:true, session:incomplete))
+    }
+  }
+
+  func testArtistMembershipOverridesFalseDetailFlagAndStopsOnMatch() async throws {
+    var target = CloudArtist(id:97,name:"目标")
+    target.followed = false
+    let other = CloudArtist(id:98,name:"甲")
+    var offsets = [Int]()
+    let result = try await CloudService.readFollowedArtists(through:97) { offset in
+      offsets.append(offset)
+      if offset == 0 { return .init(data:[other],hasMore:true) }
+      return .init(data:[other,target],hasMore:true)
+    }
+    XCTAssertEqual(offsets,[0,1])
+    XCTAssertEqual(result.map(\.id),[98,97])
+  }
+
+  func testArtistAbsenceRequiresCompleteList() async throws {
+    let other = CloudArtist(id:98,name:"甲")
+    var offsets = [Int]()
+    let result = try await CloudService.readFollowedArtists(through:97) { offset in
+      offsets.append(offset)
+      return .init(data:offset == 0 ? [other,other] : [],hasMore:offset == 0)
+    }
+    XCTAssertEqual(offsets,[0,2])
+    XCTAssertEqual(result.map(\.id),[98])
+    for partial in [#"{"data":[]}"#, #"{"hasMore":false}"#] {
+      XCTAssertThrowsError(try JSONDecoder().decode(CloudService.FollowedArtistPage.self,from:Data(partial.utf8)))
+    }
+    for items in [[],[other]] {
+      do {
+        _ = try await CloudService.readFollowedArtists(through:97) { _ in .init(data:items,hasMore:true) }
+        XCTFail("Incomplete page cannot confirm an unfollow")
+      } catch CloudError.response {}
+    }
+  }
+
+  func testFollowReadbackNoDuplicateWrites() async throws {
+    var writes = 0
+    var reads = 0
+    try await CloudService.confirmFollow(true,write:{ writes += 1 },read:{ reads += 1; return reads == 2 })
+    XCTAssertEqual(writes,1)
+    XCTAssertEqual(reads,2)
+    try await CloudService.confirmFollow(false,write:{ writes += 1; throw URLError(.timedOut) },read:{ false })
+    XCTAssertEqual(writes,2)
+    do {
+      try await CloudService.confirmFollow(true,write:{ writes += 1 },read:{ false })
+      XCTFail()
+    } catch CloudError.response {}
+    XCTAssertEqual(writes,3)
+  }
+
+  func testFollowRefusalAndCancellationStopReadback() async throws {
+    for failure in [LoginIssue.server(8821),LoginIssue.server(-460),LoginIssue.server(301)] {
+      do {
+        try await CloudService.confirmFollow(true,write:{ throw failure },read:{ XCTFail();return true })
+        XCTFail()
+      } catch let e as LoginIssue { XCTAssertEqual(e.localizedDescription,failure.localizedDescription) }
+    }
+    do {
+      try await CloudService.confirmFollow(true,write:{},read:{ throw CancellationError() })
+      XCTFail()
+    } catch is CancellationError {}
+  }
+}
+
+extension MusicServiceTests {
+  private func pair(_ seed:Int) throws -> (Song,Song) {
+    let items = [MusicPlatform.cloud,.qq].map { source in
+      MusicTrack(id:TrackID(platform:source,origin:.online,rawID:String(seed)),
+        title:"配对测试 \(seed)",artist:"测试艺人",album:source == .qq ? "合辑" : "原专辑",
+        artwork:nil,durationMS:200_000,isrc:nil)
+    }
+    let songs = OnlineCatalog.shared.songs(for:items)
+    return (try XCTUnwrap(songs.first),try XCTUnwrap(songs.last))
+  }
+
+  func testUnifiedFavoritesKeepBothAccountsAndFilterBeforeMerging() throws {
+    let (net,qq) = try pair(985701)
+    let merged = LibrarySongs.favorites([net],[qq],source:nil,query:"")
+    XCTAssertEqual(merged,[net])
+    XCTAssertEqual(merged.first?.alternateID,qq.id)
+    XCTAssertEqual(LibrarySongs.favorites([net],[qq],source:nil,query:"合辑"),[qq])
+    XCTAssertEqual(LibrarySongs.favorites([net],[qq],source:.cloud,query:""),[net])
+    XCTAssertEqual(LibrarySongs.favorites([net],[qq],source:.qq,query:""),[qq])
+  }
+
+  func testHeartFollowsRecordingWithoutImplicitSecondWrite() throws {
+    let (net,qq) = try pair(985702)
+    let player = Player(prefs:try XCTUnwrap(UserDefaults(suiteName:UUID().uuidString)))
+    player.favorites = [net.id]
+    XCTAssertTrue(player.isLiked(qq))
+    XCTAssertEqual(player.likedSources(qq),[net])
+    let id = try XCTUnwrap(qq.remote?.id)
+    player.qqLibrary.liked = [id]
+    player.like(qq)
+    XCTAssertEqual(player.favorites,[net.id])
+    XCTAssertEqual(player.qqLibrary.liked,[id])
+    player.favorites = []
+    XCTAssertTrue(player.isLiked(net))
+    XCTAssertEqual(player.likedSources(net),[qq])
+  }
+
+  func testPlaylistMappingKeepsOrderAndSkipsDifferentEditions() throws {
+    let (net,qq) = try pair(985703)
+    let (other,second) = try pair(985704)
+    var live = try XCTUnwrap(qq.remote)
+    live.aliases = ["现场版"]
+    _ = OnlineCatalog.shared.song(for:live)
+    XCTAssertNil(net.recordingPeer)
+    XCTAssertEqual(LibrarySongs.playlistTracks([qq,second,other,net],for:.cloud),[other,net])
+    XCTAssertEqual(LibrarySongs.playlistTracks([net,other,second,qq],for:.qq),[second,qq])
+    XCTAssertEqual(LibrarySongs.mergedRecordings([net,qq]),[net,qq])
+  }
+
+  func testAmbiguousPairInvalidatesBothDirections() throws {
+    let (net,qq) = try pair(985705)
+    let base = try XCTUnwrap(qq.remote)
+    let extra = MusicTrack(id:TrackID(platform:.qq,origin:.online,rawID:"985705b"),
+      title:base.title,artist:base.artist,album:base.album,artwork:nil,durationMS:base.durationMS,isrc:nil)
+    _ = OnlineCatalog.shared.song(for:extra)
+    XCTAssertNil(net.recordingPeer)
+    XCTAssertNil(qq.recordingPeer)
+    XCTAssertTrue(LibrarySongs.playlistTracks([net],for:.qq).isEmpty)
+  }
+
+  func testHistoryCombinesCountsAndForgetsBothSources() throws {
+    let (net,qq) = try pair(985706)
+    let activity = ListeningActivity()
+    let owner = UUID().uuidString
+    activity.use(account:owner)
+    defer {
+      activity.use(account:nil)
+      for key in ["playedIDs","stats.v1"] { UserDefaults.musicPreferences.removeObject(forKey:key+"."+owner) }
+    }
+    activity.listen(net)
+    activity.listen(qq)
+    XCTAssertEqual(activity.recent,[qq])
+    XCTAssertEqual(activity.stats.topSongs(2).count,1)
+    XCTAssertEqual(activity.stats.topSongs(1).first?.plays,2)
+    activity.forget(net)
+    XCTAssertTrue(activity.recentIDs.isEmpty)
+  }
+}
+
+extension MusicServiceTests {
+  func testPlaylistPreviewIgnoresAmbiguousVersionsAndRetainsOrder() async throws {
+    func make(_ source:MusicPlatform,_ id:String,_ title:String) -> MusicStudio.MusicTrack {
+      MusicTrack(id:TrackID(platform:source,origin:.online,rawID:id),title:title,artist:"歌手",album:nil,
+                 artwork:nil,durationMS:190000,isrc:nil)
+    }
+    let name = UUID().uuidString
+    let list = OnlineCatalog.shared.songs(for:[make(.cloud,"986701",name),make(.qq,"986702",name+"B"),make(.cloud,"986703",name+"C")])
+    let page = try await PlaylistMatch.build(list+[list[1]],target:.qq,progress:{ _ in }) { track in
+      if track.title == name { return [make(.qq,"986711",name)] }
+      return [make(.qq,"986712",name+"C"),make(.qq,"986713",name+"C")]
+    }
+    XCTAssertEqual(page.tracks.map(\.title),[name,name+"B"])
+    XCTAssertTrue(page.tracks.allSatisfy { $0.platform == .qq })
+    XCTAssertEqual(page.unmatched,[list[2]])
+    XCTAssertEqual(page.duplicates,1)
+    XCTAssertFalse(page.interrupted)
+  }
+
+  func testPlaylistPreviewStopsOnNetworkFailureAndKeepsDirectMatches() async throws {
+    let list = OnlineCatalog.shared.songs(for:(1...4).map { i in
+      MusicTrack(id:TrackID(platform:i == 4 ? .qq : .cloud,origin:.online,rawID:String(987700+i)),
+                 title:UUID().uuidString,artist:"甲",album:nil,artwork:nil,durationMS:88000,isrc:nil)
+    })
+    var calls = 0
+    let page = try await PlaylistMatch.build(list,target:.qq,progress:{ _ in }) { _ in
+      calls += 1
+      throw URLError(.timedOut)
+    }
+    XCTAssertEqual(calls,1)
+    XCTAssertEqual(page.tracks,[list[3]])
+    XCTAssertEqual(page.unmatched,Array(list.prefix(3)))
+    XCTAssertTrue(page.interrupted)
+  }
+}
+
+extension MusicServiceTests {
+  func testOlderLikesRefreshPreservesOnlyConcurrentEdits() {
+    let a = Song(id:-101,title:"新增",artist:"甲",platform:.cloud)
+    let b = Song(id:-102,title:"移除",artist:"乙",platform:.cloud)
+    let c = Song(id:-103,title:"其他设备新增",artist:"丙",platform:.cloud)
+    let rows = CloudConnection.mergeLikes([b,c],current:[a],changed:[a.id,b.id])
+    XCTAssertEqual(rows,[a,c])
+    XCTAssertEqual(CloudConnection.mergeLikes([b,c],current:[a],changed:[]),[b,c])
+  }
+
+  func testPendingHeartBlocksRepeatedTapOnAlternate() throws {
+    let (net,qq) = try pair(986718)
+    let player = Player(prefs:try XCTUnwrap(UserDefaults(suiteName:UUID().uuidString)))
+    let id = try XCTUnwrap(qq.remote?.id)
+    player.qqLibrary.pending.insert(id)
+    XCTAssertTrue(player.savingLike(net))
+    player.like(net)
+    XCTAssertFalse(player.favorites.contains(net.id))
+  }
+}

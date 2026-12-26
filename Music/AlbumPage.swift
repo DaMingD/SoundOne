@@ -5,6 +5,8 @@ import SwiftUI
 /// download, comments and more by the same artist.
 struct CloudAlbumView: View {
   let album: CloudAlbum
+  var counterpart: QQPage.Item? = nil
+  @State private var extra = [MusicTrack]()
   @Environment(Player.self) private var player
   @Environment(CloudConnection.self) private var cloud
   @State private var info: AlbumInfo?
@@ -17,6 +19,12 @@ struct CloudAlbumView: View {
   @State private var comments = false
 
   var body: some View {
+    if failure != nil, let counterpart {
+      QQDestination(item:counterpart)
+    } else { content }
+  }
+
+  private var content: some View {
     ScrollView {
       if let info {
         page(info)
@@ -41,6 +49,10 @@ struct CloudAlbumView: View {
         CommentsView(thread: .album(album.id)).navigationTitle("专辑评论").navigationBarTitleDisplayMode(.inline)
       }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
     }
+    .task(id:info?.album.id) {
+      guard let info else { return }
+      if let tracks = try? await AlbumFusion.qqTracks(info,known:counterpart), !Task.isCancelled { extra = tracks }
+    }
     .task(id: attempt) {
       guard info == nil else { return }
       failure = nil
@@ -59,11 +71,6 @@ struct CloudAlbumView: View {
   private func page(_ info: AlbumInfo) -> some View {
     let a = info.album
     let total = info.tracks.reduce(0) { $0 + ($1.durationMS ?? 0) }
-    let labels = Dictionary(info.tracks.map { ($0.id, AlbumDisc.key($0.disc)) }, uniquingKeysWith: { a, _ in a })
-    func discKey(_ song: Song) -> String { song.remote.flatMap { labels[$0.id] } ?? "1" }
-    let discs = Dictionary(grouping: songs, by: discKey)
-    var seen = Set<String>()
-    let discKeys = songs.map(discKey).filter { seen.insert($0).inserted }
     let best = info.tracks.compactMap(\.maxLevel).max { QualityPolicy.rank($0) < QualityPolicy.rank($1) }
     return VStack(spacing: 14) {
       CloudCover(url: album.cover ?? a.cover, seed: String(album.id), side: 240)
@@ -103,7 +110,6 @@ struct CloudAlbumView: View {
           Button(expanded ? "收起" : "展开") { withAnimation { expanded.toggle() } }.font(.footnote.bold())
         }.frame(maxWidth: .infinity, alignment: .leading)
       }
-      PlayAllBar(songs: songs, playTitle: "顺序播放", orderedAlbum: true)
       HStack(spacing: 22) {
         if cloud.account != nil {
           let saved = cloud.collections.isAlbumSaved(album.id) || (info.saved == true && !cloud.collections.loaded.contains(.album))
@@ -121,27 +127,10 @@ struct CloudAlbumView: View {
           ShareLink(item: url, subject: Text(a.name)) { Label("分享", systemImage: "square.and.arrow.up") }
         }
       }.font(.subheadline).labelStyle(.titleAndIcon).buttonStyle(.borderless).tint(.primary)
-      LazyVStack(alignment: .leading, spacing: 0) {
-        ForEach(discKeys, id: \.self) { disc in
-          let tracks = discs[disc] ?? []
-          if discKeys.count > 1 {
-            let title = Int(disc) == nil ? disc : "CD " + disc
-            HStack {
-              Text(title).font(.headline)
-              Text("\(tracks.count) 首").font(.caption).foregroundStyle(.secondary)
-              Spacer()
-              Button("播放本碟", systemImage: "play.circle.fill") {
-                guard let first = tracks.first else { return }
-                player.setMode(.sequence)
-                player.select(first, in: tracks, from: a.name + " · " + title)
-              }.font(.subheadline).tint(.pink)
-            }.padding(.top, 12).padding(.bottom, 4)
-          }
-          ForEach(tracks.enumerated(), id: \.element.id) { i, song in
-            AlbumTrackRow(song: song, queue: songs, position: i + 1)
-            Divider().padding(.leading, 36)
-          }
-        }
+      if info.tracks.isEmpty {
+        ContentUnavailableView("暂无歌曲",systemImage:"music.note")
+      } else {
+        UnifiedSongs(tracks:info.tracks + extra,term:nil,hqOnly:false,commit:{},source:.constant(nil),albumOrder:info.tracks)
       }
       if let first = a.people.first?.id, first > 0 {
         MoreByArtist(artistID: first, artistName: a.people.first?.name ?? "", excluding: album.id)
@@ -150,40 +139,45 @@ struct CloudAlbumView: View {
   }
 }
 
-/// A track number instead of a cover: every track on an album shares the same art.
-private struct AlbumTrackRow: View {
-  let song: Song
-  let queue: [Song]
-  let position: Int
-  @Environment(Player.self) private var player
-  @Environment(\.queueSource) private var source
-  var body: some View {
-    let t = song.remote
-    Button {
-      player.select(song, in: queue, from: source)
-    } label: {
-      HStack(spacing: 12) {
-        Group {
-          if player.current == song {
-            PlaybackWaveform().foregroundStyle(.pink)
-          } else {
-            Text(String(t?.trackNumber ?? position)).font(.body.monospacedDigit()).foregroundStyle(.secondary)
-          }
-        }.frame(width: 24)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(song.title).font(.body).foregroundStyle(t?.unplayable != nil ? Color.secondary : .primary)
-          HStack(spacing: 4) {
-            TrackBadges(track: t)
-            if let artists = t?.artists, artists.count > 1 {
-              Text(song.artist).font(.caption).foregroundStyle(.secondary)
-            }
-          }
-        }.lineLimit(1)
-        Spacer()
-        if player.favorites.contains(song.id) { Image(systemName: "heart.fill").foregroundStyle(.pink).font(.caption) }
-        Text(song.sampleLength).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-      }.frame(minHeight: 48).contentShape(Rectangle())
-    }.buttonStyle(.plain).accessibilityIdentifier("song-\(song.id)").songActions(song)
+/// Match the two catalogs without changing the selected edition or track order.
+enum AlbumFusion {
+  // Only use recordings present on the opened edition. Other editions can have bonus tracks.
+  static func matched(_ primary:[MusicTrack], _ other:[MusicTrack]) -> [MusicTrack] {
+    let ids = Set(primary.map(\.id))
+    return UnifiedSearch.grouped(primary + other).compactMap { ids.contains($0.primary.id) ? $0.alternate : nil }
+  }
+
+  @MainActor static func qqTracks(_ info:AlbumInfo, known:QQPage.Item?) async throws -> [MusicTrack] {
+    let catalog = QQCatalog()
+    let candidates: [QQPage.Item]
+    if let known { candidates = [known] }
+    else {
+      candidates = try await catalog.searchPage(info.album.name,offset:0,category:"专辑").qqItems
+    }
+    for item in candidates.filter({ ArtistCatalog.key($0.name) == ArtistCatalog.key(info.album.name) }).prefix(2) {
+      try Task.checkCancellation()
+      guard case .album = item.id else { continue }
+      let page = try await catalog.detailPage(item.id,tab:.hot,offset:0)
+      let tracks = matched(info.tracks,page.tracks)
+      if !tracks.isEmpty { return tracks }
+    }
+    return []
+  }
+
+  @MainActor static func cloudTracks(_ name:String, tracks:[MusicTrack], service:CloudService) async throws -> [MusicTrack] {
+    let results = try await service.searchPage(name,.albums,offset:0).albums
+    let artists = Set(tracks.flatMap { $0.artists?.map { ArtistCatalog.key($0.name) } ?? [ArtistCatalog.key($0.artist)] })
+    let candidates = results.filter {
+      ArtistCatalog.key($0.name) == ArtistCatalog.key(name) &&
+        ($0.people.isEmpty || $0.people.contains { artists.contains(ArtistCatalog.key($0.name)) })
+    }
+    for album in candidates.prefix(2) {
+      try Task.checkCancellation()
+      let other = try await service.albumInfo(album.id)
+      let hits = matched(tracks,other.tracks)
+      if !hits.isEmpty { return hits }
+    }
+    return []
   }
 }
 

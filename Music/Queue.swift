@@ -8,8 +8,8 @@ extension Notification.Name {
 enum PlaylistTargets {
   static func available(_ songs:[Song], cloud:Bool, qq:Bool) -> Set<MusicPlatform> {
     var targets = Set<MusicPlatform>()
-    if cloud && songs.contains(where:{ $0.platform == .cloud }) { targets.insert(.cloud) }
-    if qq && songs.contains(where:{ $0.platform == .qq }) { targets.insert(.qq) }
+    if cloud && songs.contains(where:{ $0.platform == .cloud || $0.remote != nil }) { targets.insert(.cloud) }
+    if qq && songs.contains(where:{ $0.platform == .qq || $0.remote != nil }) { targets.insert(.qq) }
     return targets
   }
 }

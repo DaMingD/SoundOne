@@ -11,6 +11,8 @@ final class OnlineCatalog: @unchecked Sendable {
   private var tracks = [Int: MusicTrack]()
   private var ids = [TrackID: Int]()
   private var order = [Int]()
+  private var byTitle = [String: Set<Int>]()
+  private var paired = [Int: Int]()
   private var lyrics = [Int: (lines: [String], times: [Double]?)]()
   private let key = "onlineTracks.v1"
   /// Songs remembered on this device. Songs in use are never the ones dropped (see `protected`).
@@ -74,6 +76,10 @@ final class OnlineCatalog: @unchecked Sendable {
     let merged = track.merged(over: old)
     guard old != merged else { return slot }
     dirty = true
+    if let old { removeTitle(old.title, slot:slot) }
+    let title = UnifiedSearch.key(merged.title)
+    for member in byTitle[title] ?? [] { paired[member] = nil }
+    byTitle[title,default:[]].insert(slot)
     tracks[slot] = merged
     if let old, old.artwork != merged.artwork { Self.images.removeObject(forKey: NSNumber(value: slot)) }
     ids[track.id] = slot
@@ -100,6 +106,38 @@ final class OnlineCatalog: @unchecked Sendable {
       guard let slot, seen.insert(slot).inserted else { return nil }
       return Song(id: slot, title: track.title, artist: track.artist, platform: track.id.platform)
     }
+  }
+
+  private func removeTitle(_ title:String, slot:Int) {
+    let key = UnifiedSearch.key(title)
+    paired[slot] = nil
+    byTitle[key]?.remove(slot)
+    if byTitle[key]?.isEmpty == true { byTitle[key] = nil }
+    for member in byTitle[key] ?? [] { paired[member] = nil }
+  }
+
+  // Only accept a unique match in both directions. A title alone never authorizes
+  // changing a favorite or adding a track to a different service's playlist.
+  func counterpart(of id:Int) -> Song? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let track = tracks[id] else { return nil }
+    if paired[id] == nil {
+      let ids = byTitle[UnifiedSearch.key(track.title)] ?? []
+      func matches(_ source:MusicTrack) -> [Int] {
+        ids.filter { other in tracks[other].map { UnifiedSearch.sameRecording(source,$0) } == true }
+      }
+      let candidates = matches(track)
+      if candidates.count == 1, let first = candidates.first, let other = tracks[first],
+         matches(other) == [id] {
+        paired[id] = first
+        paired[first] = id
+      } else {
+        paired[id] = id
+      }
+    }
+    guard let other = paired[id], other != id, let match = tracks[other] else { return nil }
+    return Song(id:other,title:match.title,artist:match.artist,platform:match.id.platform)
   }
 
   func slot(of id: TrackID) -> Int? {
@@ -186,7 +224,10 @@ final class OnlineCatalog: @unchecked Sendable {
     let candidates = order.filter { !keep.contains($0) }.sorted { (lastUse[$0] ?? 0) < (lastUse[$1] ?? 0) }
     let drop = Set(candidates.prefix(order.count - Self.limit))
     for slot in drop {
-      if let t = tracks.removeValue(forKey: slot) { ids[t.id] = nil }
+      if let t = tracks.removeValue(forKey: slot) {
+        ids[t.id] = nil
+        removeTitle(t.title,slot:slot)
+      }
       lastUse[slot] = nil
       lyrics[slot] = nil
     }
@@ -268,6 +309,7 @@ final class OnlineCatalog: @unchecked Sendable {
   func loadImage(_ id: Int, thumbnail: Bool = false) async -> UIImage? {
     guard !Task.isCancelled else { return nil }
     if let hit = Self.cachedImage(id) { return hit }
+    let generation = Self.coverLock.withLock { Self.coverGeneration }
     guard let item = track(id) else { return nil }
     let size = thumbnail ? 160 : 600
     let local = await DownloadCenter.center(item.id.platform).coverURL(for: item.id)
@@ -281,7 +323,11 @@ final class OnlineCatalog: @unchecked Sendable {
     } else { return nil }
     guard !Task.isCancelled, track(id)?.artwork == item.artwork else { return nil }
     if !thumbnail {
-      Self.images.setObject(image, forKey: NSNumber(value: id), cost: Int(image.size.width * image.size.height * 4))
+      Self.coverLock.withLock {
+        if Self.coverGeneration == generation {
+          Self.images.setObject(image, forKey: NSNumber(value: id), cost: Int(image.size.width * image.size.height * 4))
+        }
+      }
     }
     return image
   }
@@ -320,11 +366,32 @@ final class OnlineCatalog: @unchecked Sendable {
   /// `cached: false` skips the memory and disk caches (tests use it to exercise the network).
   private static let qqHosts: Set<String> = ["y.gtimg.cn","y.qq.com","qpic.y.qq.com","music-file.y.qq.com","p.qpic.cn","qlogo1.store.qq.com"]
 
+  static func coverPath(_ url:URL) -> String? {
+    guard let parts = URLComponents(url:url,resolvingAgainstBaseURL:false),
+          let host = parts.host?.lowercased(), parts.user == nil, parts.password == nil,
+          parts.port == nil || parts.port == 443 else { return nil }
+    if qqHosts.contains(host) { return host + parts.path }
+    return host.hasSuffix(".music.126.net") ? parts.path : nil
+  }
+
   func thumbnailPreview(_ id:Int) -> UIImage? {
-    guard let base = track(id)?.artwork, let parts = URLComponents(url:base,resolvingAgainstBaseURL:false),
-          let host = parts.host?.lowercased() else { return nil }
-    let path = Self.qqHosts.contains(host) ? host + parts.path : parts.path
+    guard let base = track(id)?.artwork, let path = Self.coverPath(base) else { return nil }
     return Self.byURL.object(forKey:(path + "@160") as NSString)
+  }
+
+  // Reuse a small disk cover immediately after relaunch, without another request.
+  static func cachedPreview(_ url:URL) async -> UIImage? {
+    guard !Task.isCancelled, let path = coverPath(url) else { return nil }
+    let key = path + "@160"
+    if let hit = byURL.object(forKey:key as NSString) { return hit }
+    let generation = coverLock.withLock { coverGeneration }
+    guard let data = try? Data(contentsOf:coverFile(key)), !Task.isCancelled,
+          let ready = decodeCover(data,size:160) else { return nil }
+    return coverLock.withLock {
+      guard generation == coverGeneration else { return nil }
+      byURL.setObject(ready,forKey:key as NSString,cost:160 * 160 * 4)
+      return ready
+    }
   }
 
   static func qqThumbnail(_ url:URL, size:Int) -> URL? {
@@ -340,10 +407,8 @@ final class OnlineCatalog: @unchecked Sendable {
     parts.scheme = "https"
     let host = parts.host?.lowercased() ?? ""
     let qq = qqHosts.contains(host)
-    guard parts.user == nil, parts.password == nil,
-          parts.port == nil || parts.port == 443 else { return nil }
+    guard let cachePath = coverPath(base) else { return nil }
     if !qq { parts.queryItems = [URLQueryItem(name: "param", value: "\(size)y\(size)")] }
-    let cachePath = qq ? host + parts.path : parts.path
     let key = (cachePath + "@\(size)") as NSString
     let file = coverFile(key as String)
     let generation = coverLock.withLock { coverGeneration }
@@ -354,8 +419,11 @@ final class OnlineCatalog: @unchecked Sendable {
       for source in files {
         guard !Task.isCancelled else { return nil }
         if let data = try? Data(contentsOf: source), let ready = decodeCover(data, size: size) {
-          byURL.setObject(ready, forKey: key, cost: Int(ready.size.width * ready.size.height * 4))
-          return ready
+          return coverLock.withLock {
+            guard generation == coverGeneration else { return nil }
+            byURL.setObject(ready, forKey: key, cost: Int(ready.size.width * ready.size.height * 4))
+            return ready
+          }
         }
       }
     }
@@ -368,12 +436,13 @@ final class OnlineCatalog: @unchecked Sendable {
     guard !hosts.isEmpty else { return nil }
     let path = parts
     let network = qq ? CoverNetwork.qq : CoverNetwork.shared
+    let recovery = await NetworkMonitor.shared.recovery
     var found: Data?
     if let original = path.url, let small = qqThumbnail(original,size:size) {
-      found = await network.data(key:small.absoluteString,hosts:hosts) { _ in small }
+      found = await network.data(key:small.absoluteString,hosts:hosts,recovery:recovery) { _ in small }
     }
     if found == nil && !Task.isCancelled {
-      found = await network.data(key: key as String, hosts: hosts, priority:priority) { host in
+      found = await network.data(key: key as String, hosts: hosts, priority:priority, recovery:recovery) { host in
         var copy = path
         copy.host = host
         return copy.url
@@ -403,6 +472,7 @@ final class OnlineCatalog: @unchecked Sendable {
 
 extension Song {
   var isOnline: Bool { id < 0 }
+  var recordingPeer: Song? { OnlineCatalog.shared.counterpart(of:id) }
   var remote: MusicTrack? { isOnline ? OnlineCatalog.shared.track(id) : nil }
   /// An online song this device has seen.
   static func find(_ id: Int) -> Song? { OnlineCatalog.shared.song(id) }
@@ -411,7 +481,7 @@ extension Song {
 
 /// Cover downloads, shared by the whole app.
 actor CoverNetwork {
-  static let shared = CoverNetwork(fetch: { await OnlineCatalog.fetch($0) })
+  static let shared = CoverNetwork(hedgeDelay:.milliseconds(800),fetch: { await OnlineCatalog.fetch($0) })
   // A slow NetEase mirror must not block the currently playing QQ cover.
   static let qq = CoverNetwork(limit:3,fetch:{ await OnlineCatalog.fetch($0) })
 
@@ -427,6 +497,8 @@ actor CoverNetwork {
     var readers: Set<UUID>
   }
   private var inflight = [String: Request]()
+  private var failures = [String:ContinuousClock.Instant]()
+  private var recovery = 0
   private var running = 0
   private var waiting = [(id: UUID, priority: Bool, continuation: CheckedContinuation<Bool, Never>)]()
   /// The host that answered last; tried first next time.
@@ -445,8 +517,14 @@ actor CoverNetwork {
   }
 
   /// One fetch per key, however many views ask for it at the same time.
-  func data(key: String, hosts: [String], priority:Bool = false, url: @escaping @Sendable (String) -> URL?) async -> Data? {
+  func data(key: String, hosts: [String], priority:Bool = false, recovery:Int = 0, url: @escaping @Sendable (String) -> URL?) async -> Data? {
     guard !Task.isCancelled else { return nil }
+    if recovery > self.recovery {
+      self.recovery = recovery
+      failures.removeAll()
+      resting.removeAll()
+    }
+    if !priority, let until = failures[key], until > .now { return nil }
     let reader = UUID()
     let task: Task<Data?, Never>
     if let existing = inflight[key] {
@@ -459,6 +537,12 @@ actor CoverNetwork {
     }
     return await withTaskCancellationHandler {
       let result = await task.value
+      if !Task.isCancelled, !task.isCancelled, recovery == self.recovery {
+        if result == nil {
+          if failures.count >= 128 { failures.removeAll() }
+          failures[key] = .now.advanced(by:.seconds(8))
+        } else { failures[key] = nil }
+      }
       detach(reader, key: key)
       return Task.isCancelled ? nil : result
     } onCancel: {

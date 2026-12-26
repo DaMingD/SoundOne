@@ -140,10 +140,67 @@ extension CloudService {
     _ = try await fetch(Status.self, on ? "/api/album/sub" : "/api/album/unsub", ["id": id], needsLogin: true)
   }
 
-  func followArtist(_ id: Int64, _ on: Bool) async throws {
-    _ = try await fetch(
-      Status.self, on ? "/api/artist/sub" : "/api/artist/unsub",
-      ["artistId": id, "artistIds": "[\(id)]"], needsLogin: true)
+  // Detail responses can say followed=false even for artists in the signed-in
+  // user's list. Only membership in that list establishes a follow.
+  func artistFollowing(_ id: Int64) async throws -> Bool {
+    guard id > 0 else { throw CloudError.response }
+    return try await followedArtists(through: id).contains { $0.id == id }
+  }
+
+  static func artistFollowForm(_ id: Int64, on: Bool, session: [String: String]) throws
+    -> (path: String, form: [String: String])
+  {
+    guard id > 0 else { throw CloudError.response }
+    guard session["MUSIC_U"]?.isEmpty == false, let token = session["__csrf"], !token.isEmpty
+    else { throw ServiceError.invalidSession }
+    return (on ? "/api/artist/sub" : "/api/artist/unsub",
+            ["artistId": String(id), "artistIds": "[\(id)]", "csrf_token": token])
+  }
+
+  func followArtist(_ id: Int64, _ on: Bool, userID: String) async throws {
+    guard id > 0 else { throw CloudError.response }
+    if browser == nil { try await ensureSession?() }
+    guard let owner = browser, try await owner.identity().userID == userID else {
+      throw ServiceError.invalidSession
+    }
+    let session = try await CloudDeadline.run(.seconds(5)) { await owner.sessionValues() }
+    let request = try Self.artistFollowForm(id, on: on, session: session)
+    try Task.checkCancellation()
+    guard owner === browser else { throw CancellationError() }
+    try await Self.confirmFollow(on, write: {
+      let bytes = try await owner.request(request.path, form: request.form)
+      try self.check(bytes)
+      let result = try JSONDecoder().decode(Status.self, from: bytes)
+      guard result.code == 200 else { throw CloudError.response }
+    }, read: {
+      guard owner === self.browser else { throw CancellationError() }
+      return try await self.artistFollowing(id)
+    })
+  }
+
+  static func confirmFollow(_ desired:Bool, write:() async throws -> Void, read:() async throws -> Bool) async throws {
+    var failure: Error?
+    do { try await write() }
+    catch {
+      let category = PlaybackErrors.classify(error).0
+      guard ![.cancelled,.login,.refused].contains(category) else { throw error }
+      if case LoginIssue.server(8821) = error { throw error }
+      failure = error
+    }
+    // Allow a brief propagation delay. Never retry the write.
+    for attempt in 0...1 {
+      try Task.checkCancellation()
+      if attempt == 1 { try await Task.sleep(for:.milliseconds(650)) }
+      do {
+        let actual = try await read()
+        try Task.checkCancellation()
+        if actual == desired { return }
+      } catch {
+        if error is CancellationError { throw error }
+        throw failure ?? error
+      }
+    }
+    throw failure ?? CloudError.response
   }
 
   func subscribeMV(_ id: Int64, _ on: Bool) async throws {
@@ -168,19 +225,41 @@ extension CloudService {
     }
   }
 
-  func followedArtists() async throws -> [CloudArtist] {
-    struct Reply: Decodable {
-      let data: [CloudArtist]?
-      let hasMore: Bool?
+  struct FollowedArtistPage: Decodable {
+    let data: [CloudArtist]
+    let hasMore: Bool
+  }
+
+  func followedArtists(through target: Int64? = nil) async throws -> [CloudArtist] {
+    if browser == nil { try await ensureSession?() }
+    guard let owner = browser else { throw ServiceError.invalidSession }
+    return try await Self.readFollowedArtists(through: target) { offset in
+      guard owner === self.browser else { throw CancellationError() }
+      return try await self.fetch(
+        FollowedArtistPage.self, "/api/artist/sublist",
+        ["limit": 100, "offset": offset, "total": true], needsLogin: true)
     }
-    var all = [CloudArtist]()
+  }
+
+  static func readFollowedArtists(
+    through target: Int64? = nil, page: (Int) async throws -> FollowedArtistPage
+  ) async throws -> [CloudArtist] {
+    var artists = [CloudArtist]()
+    var seen = Set<Int64>()
+    var offset = 0
     while true {
-      let page = try await fetch(
-        Reply.self, "/api/artist/sublist", ["limit": 100, "offset": all.count, "total": true],
-        needsLogin: true)
-      let items = page.data ?? []
-      all += items
-      if page.hasMore != true || items.isEmpty || all.count > 3000 { return all }
+      try Task.checkCancellation()
+      let result = try await page(offset)
+      try Task.checkCancellation()
+      let previous = seen.count
+      for artist in result.data where seen.insert(artist.id).inserted {
+        artists.append(artist)
+        if artist.id == target { return artists }
+      }
+      if !result.hasMore { return artists }
+      // Never report a successful unfollow based on a truncated or stalled list.
+      guard seen.count > previous else { throw CloudError.response }
+      offset += result.data.count
     }
   }
 
@@ -269,9 +348,12 @@ struct CloudMV: Identifiable, Hashable, Decodable, Sendable {
     let id: Int64
   }
 
+  private var artistRevision = 0
+  private(set) var pendingArtists = Set<Int64>()
   private var revision = 0
   func reset() {
     revision += 1
+    pendingArtists = []
     generation = [:]
     problem = nil
     loading = []
@@ -296,9 +378,17 @@ struct CloudMV: Identifiable, Hashable, Decodable, Sendable {
         guard revision == version, !Task.isCancelled else { return }
         albums = result
       case .artist:
+        let start = artistRevision
         let result = try await service.followedArtists()
         guard revision == version, !Task.isCancelled else { return }
-        artists = result
+        if start == artistRevision && pendingArtists.isEmpty {
+          artists = result
+          overrides = overrides.filter { $0.key.kind != .artist }
+        } else {
+          let changed = overrides.filter { $0.key.kind == .artist }
+          artists = artists.filter { changed[Key(kind:.artist,id:$0.id)] == true }
+            + result.filter { changed[Key(kind:.artist,id:$0.id)] == nil }
+        }
       case .mv:
         let result = try await service.savedMVs()
         guard revision == version, !Task.isCancelled else { return }
@@ -320,8 +410,8 @@ struct CloudMV: Identifiable, Hashable, Decodable, Sendable {
   func isAlbumSaved(_ id: Int64) -> Bool {
     overrides[Key(kind: .album, id: id)] ?? albums.contains { $0.id == id }
   }
-  func isFollowing(_ id: Int64, fallback: Bool = false) -> Bool {
-    overrides[Key(kind: .artist, id: id)] ?? (artists.contains { $0.id == id } || fallback)
+  func isFollowing(_ id: Int64) -> Bool {
+    overrides[Key(kind: .artist, id: id)] ?? artists.contains { $0.id == id }
   }
   func isMVSaved(_ id: Int64) -> Bool {
     overrides[Key(kind: .mv, id: id)] ?? mvs.contains { $0.id == id }
@@ -330,24 +420,48 @@ struct CloudMV: Identifiable, Hashable, Decodable, Sendable {
     overrides[Key(kind: .playlist, id: id)] ?? fallback
   }
 
-  /// Flips a collect state right away, then confirms with NetEase.
+  /// Artist writes keep the last confirmed state while pending. In particular, a
+  /// refused unfollow must not remove and reinsert a different copy at the top.
   @discardableResult
   func toggle(_ kind: Kind, _ id: Int64, to on: Bool, send: @escaping () async throws -> Void,
               album: CloudAlbum? = nil, artist: CloudArtist? = nil) async -> Bool {
     let version = revision
     let key = Key(kind: kind, id: id)
+    if kind == .artist { pendingArtists.insert(id); artistRevision += 1 }
     let n = (generation[key] ?? 0) + 1
+    defer {
+      if kind == .artist, revision == version, generation[key] == n {
+        pendingArtists.remove(id)
+        artistRevision += 1
+      }
+    }
     generation[key] = n
-    overrides[key] = on
-    apply(kind, id, on, album: album, artist: artist)
+    if kind != .artist {
+      overrides[key] = on
+      apply(kind, id, on, album: album, artist: artist)
+    }
     do {
       try await send()
+      if kind == .artist {
+        guard version == revision, generation[key] == n else { return false }
+        overrides[key] = on
+        apply(kind, id, on, album: album, artist: artist)
+      }
       return true
     } catch {
-      guard version == revision, generation[key] == n else { return true }
-      overrides[key] = !on
-      apply(kind, id, !on, album: album, artist: artist)
-      problem = (on ? "收藏" : "取消收藏") + "未能同步到网易云：" + StreamDeck.describe(error)
+      guard version == revision, generation[key] == n else { return kind != .artist }
+      if kind != .artist {
+        overrides[key] = !on
+        apply(kind, id, !on, album: album, artist: artist)
+      }
+      let action = kind == .artist ? (on ? "关注" : "取消关注") : (on ? "收藏" : "取消收藏")
+      let reason: String
+      if kind == .artist, case LoginIssue.server(8821) = error {
+        reason = "网易云要求验证（8821），请在个人中心通过官方登录页重新验证"
+      } else if kind == .artist, case CloudError.response = error {
+        reason = "关注状态未确认，请下拉刷新关注列表"
+      } else { reason = kind == .artist ? PlaybackErrors.message(error) : StreamDeck.describe(error) }
+      problem = action + "未能同步到网易云：" + reason
       return false
     }
   }

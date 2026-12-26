@@ -452,12 +452,17 @@ extension CloudService: LibraryFeeds {
       async let about: Void = update(.profile) {
         try await feeds.profile(for: user)
       } apply: { self.profile = $0 }
+      let versions = likeGeneration
+      let unsettled = pendingLikes
       async let likes: Void = update(.likes) {
         try await feeds.favorites(for: user)
       } apply: { tracks in
-        self.liked = OnlineCatalog.shared.songs(for: tracks)
+        let changed = unsettled.union(self.likeGeneration.keys.filter { self.likeGeneration[$0] != versions[$0] })
+        self.liked = Self.mergeLikes(OnlineCatalog.shared.songs(for:tracks),current:self.liked,changed:changed)
         self.likedLoaded = true
-        self.persist(.likes, Snapshot(tracks: tracks))
+        if self.pendingLikes.isEmpty {
+          self.persist(.likes, Snapshot(tracks:self.liked.compactMap(\.remote)))
+        }
         self.onLikes?(Set(self.liked.map(\.id)))
       }
       async let mine: Void = update(.lists) {
@@ -547,6 +552,12 @@ extension CloudService: LibraryFeeds {
 
   /// Per-song generation of like requests, so a late failure never undoes a newer tap.
   @ObservationIgnored private var likeGeneration: [Int: Int] = [:]
+  @ObservationIgnored private var pendingLikes = Set<Int>()
+
+  static func mergeLikes(_ fetched:[Song], current:[Song], changed:Set<Int>) -> [Song] {
+    guard !changed.isEmpty else { return fetched }
+    return current.filter { changed.contains($0.id) } + fetched.filter { !changed.contains($0.id) }
+  }
 
   /// Likes or unlikes on NetEase, updating the list right away and rolling back on failure.
   func setLiked(_ song: Song, _ like: Bool) async -> Bool {
@@ -554,24 +565,30 @@ extension CloudService: LibraryFeeds {
     let token = restoreRevision
     let generation = (likeGeneration[song.id] ?? 0) + 1
     likeGeneration[song.id] = generation
-    let index = liked.firstIndex(of: song)
+    pendingLikes.insert(song.id)
+    defer {
+      if token == restoreRevision && likeGeneration[song.id] == generation {
+        pendingLikes.remove(song.id)
+        if likedLoaded && pendingLikes.isEmpty { persist(.likes,Snapshot(tracks:liked.compactMap(\.remote))) }
+      }
+    }
+    let index = liked.firstIndex { $0.id == song.id }
     if like {
       if index == nil { liked.insert(song, at: 0) }
     } else {
-      liked.removeAll { $0 == song }
+      liked.removeAll { $0.id == song.id }
     }
     do {
       try await service.setLiked(track.id, like)
       guard token == restoreRevision else { return false }
-      if likedLoaded { persist(.likes, Snapshot(tracks: liked.compactMap(\.remote))) }
       return true
     } catch {
       guard token == restoreRevision else { return false }
       // Only the newest request for this song may roll back.
       guard likeGeneration[song.id] == generation else { return true }
       if like {
-        liked.removeAll { $0 == song }
-      } else if !liked.contains(song) {
+        liked.removeAll { $0.id == song.id }
+      } else if !liked.contains(where:{ $0.id == song.id }) {
         liked.insert(song, at: min(index ?? 0, liked.count))
       }
       issue = PlaybackErrors.message(error)
@@ -616,6 +633,7 @@ extension CloudService: LibraryFeeds {
     charts = []
     dailyReasons = [:]
     likeGeneration = [:]
+    pendingLikes = []
     revision += 1
     retryTask?.cancel()
     loading?.cancel()
@@ -749,20 +767,23 @@ struct CloudCover: View {
     let url: URL?
     let size: Int
   }
+  private struct Attempt: Equatable { let key:CoverKey; let recovery:Int }
   @State private var loaded: (key: CoverKey, image: UIImage)?
   var body: some View {
     let request = CoverKey(url: url, size: side > 80 ? 600 : 160)
     Group {
-      if let loaded, loaded.key == request {
+      if let loaded, loaded.key.url == request.url {
         Image(uiImage: loaded.image).resizable().scaledToFill().accessibilityIdentifier("loadedCover")
       } else {
         RecordPlaceholder(seed:seed,side:side)
       }
     }.frame(width: side, height: side).clipShape(RoundedRectangle(cornerRadius: side * 0.13))
-      .task(id: request) {
-        guard loaded?.key != request else { return }
-        loaded = nil
-        guard let url, let image = await OnlineCatalog.image(url, size: request.size), !Task.isCancelled else { return }
+      .task(id: Attempt(key:request,recovery:NetworkMonitor.shared.recovery)) {
+        guard loaded?.key != request, let url else { return }
+        if request.size > 160, let preview = await OnlineCatalog.cachedPreview(url), !Task.isCancelled {
+          loaded = (CoverKey(url:url,size:160),preview)
+        }
+        guard let image = await OnlineCatalog.image(url, size: request.size), !Task.isCancelled else { return }
         loaded = (request, image)
       }
   }

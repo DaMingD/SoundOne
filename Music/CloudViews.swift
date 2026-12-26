@@ -20,18 +20,18 @@ struct LikedSongsView: View {
             .font(.footnote).foregroundStyle(.secondary)
         }
         if selected != .cloud && qq.errors.contains(.liked) {
-          Button("QQ 音乐收藏同步失败，轻点重试") { Task { await qq.sync(.liked,catalog:player.qqCatalog,force:true) } }
+          RetryBanner(message:"QQ 音乐收藏未同步") { await qq.sync(.liked,catalog:player.qqCatalog,force:true) }
         }
         if selected != .qq && cloud.failures.contains(.likes) {
-          Button("网易云收藏同步失败，轻点重试") { Task { await cloud.refresh() } }
+          RetryBanner(message:"网易云收藏未同步") { await cloud.refresh() }
         }
         if songs.isEmpty {
           if (selected != .cloud && qq.loading.contains(.liked)) || (selected != .qq && cloud.pending.contains(.likes)) {
-            ProgressView("正在同步收藏").frame(maxWidth:.infinity)
+            CatalogLoading(title:"正在同步收藏")
           } else if !query.isEmpty {
             ContentUnavailableView.search(text:query)
           } else if !(selected != .cloud && qq.errors.contains(.liked)) && !(selected != .qq && cloud.failures.contains(.likes)) {
-            ContentUnavailableView("还没有喜欢的歌曲",systemImage:"heart",description:Text("在播放页轻点爱心，收藏到歌曲所属平台。"))
+            ContentUnavailableView("还没有喜欢的歌曲",systemImage:"heart",description:Text("在播放页轻点爱心，喜欢的歌曲会出现在这里。"))
           }
         } else {
           PlayAllBar(songs:songs,playTitle:"播放全部")

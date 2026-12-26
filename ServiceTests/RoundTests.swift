@@ -326,6 +326,40 @@ extension RoundTests {
     XCTAssertEqual(activity.recentIDs.first, song.id)
     activity.use(account: nil)
   }
+
+  func testQQHistorySurvivesRestoreAndNeverLeaksIntoGuestOrCloud() throws {
+    let id = UUID().uuidString
+    let activity = ListeningActivity()
+    let guest = (activity.recentIDs, activity.searches)
+    let song = try XCTUnwrap(OnlineCatalog.shared.song(for:MusicTrack(
+      id:TrackID(platform:.qq, origin:.online, rawID:"HistoryQQ840001"), title:"历史测试",
+      artist:"测试", album:nil, artwork:nil, durationMS:200_000, isrc:nil)))
+    defer {
+      for key in ["playedIDs","searchTerms","stats.v1"] {
+        UserDefaults.musicPreferences.removeObject(forKey: key + ".qq." + id)
+      }
+    }
+    activity.useQQ(account:id)
+    activity.use(account:nil)
+    activity.listen(song)
+    activity.search(id)
+    activity.use(account:id)
+    XCTAssertTrue(activity.recentIDs.isEmpty)
+    XCTAssertTrue(activity.searches.isEmpty)
+    activity.useQQ(account:id + "2")
+    XCTAssertEqual(activity.owner,id)
+    activity.use(account:nil)
+    XCTAssertTrue(activity.recentIDs.isEmpty)
+    XCTAssertTrue(activity.searches.isEmpty)
+    activity.useQQ(account:nil)
+    XCTAssertEqual(activity.recentIDs,guest.0)
+    XCTAssertEqual(activity.searches,guest.1)
+    let restored = ListeningActivity()
+    restored.useQQ(account:id)
+    XCTAssertEqual(restored.recentIDs,[song.id])
+    XCTAssertEqual(restored.searches,[id])
+    XCTAssertEqual(restored.stats.topSongs(1).first?.plays,1)
+  }
 }
 
 // MARK: Round 4
@@ -860,7 +894,7 @@ extension RoundTests {
   }
 
   private var hosts: [String] { ["p1.music.126.net", "p2.music.126.net", "p3.music.126.net", "p4.music.126.net"] }
-  private func url(_ host: String) -> URL? { URL(string: "https://\(host)/a.jpg") }
+  nonisolated private var url: @Sendable (String) -> URL? { { URL(string:"https://\($0)/a.jpg") } }
 
   func testLargePlaybackCoverPrecedesWaitingThumbnails() async {
     let probe = Probe()
@@ -2058,7 +2092,7 @@ extension RoundTests {
 extension RoundTests {
   func testCoverLightSurvivesCacheEvictionOnWake() async throws {
     let path = "/\(UUID().uuidString).png"
-    let url = try XCTUnwrap(URL(string: "https://example.invalid" + path))
+    let url = try XCTUnwrap(URL(string: "https://p1.music.126.net" + path))
     let key = try XCTUnwrap((path + "@600").addingPercentEncoding(withAllowedCharacters: .alphanumerics))
     let file = OnlineCatalog.coverFolder.appendingPathComponent(key + ".img")
     try FileManager.default.createDirectory(at: OnlineCatalog.coverFolder, withIntermediateDirectories: true)
@@ -2106,7 +2140,7 @@ extension RoundTests {
 
     // Switch songs in the background. Even paused, the next foreground
     // frame should use the new artwork from disk, not the previous song.
-    let nextURL = try XCTUnwrap(URL(string: "https://example.invalid/\(UUID().uuidString).png"))
+    let nextURL = try XCTUnwrap(URL(string: "https://p2.music.126.net/\(UUID().uuidString).png"))
     let nextKey = try XCTUnwrap((nextURL.path + "@600").addingPercentEncoding(withAllowedCharacters: .alphanumerics))
     let nextFile = OnlineCatalog.coverFolder.appendingPathComponent(nextKey + ".img")
     let next = MusicTrack(id: track(UUID().uuidString).id, title: "Next", artist: "Test",
@@ -2192,5 +2226,67 @@ extension RoundTests {
     await restored.flushIndex()
     XCTAssertNotNil(restored.localResource(for: cloud.id))
     XCTAssertNil(restored.localResource(for: qq.id))
+  }
+}
+
+extension RoundTests {
+  func testCoverFailureBackoffEndsOnReconnectOrPlayerPriority() async {
+    let network = CoverNetwork(fetch:{ _ in nil })
+    func request(_ priority:Bool = false,_ recovery:Int = 0) async {
+      _ = await network.data(key:"cover",hosts:["p1.music.126.net"],priority:priority,recovery:recovery) {
+        URL(string:"https://\($0)/fixture.jpg")
+      }
+    }
+    await request()
+    await request()
+    let first = await network.started
+    XCTAssertEqual(first,1)
+    await request(true)
+    let promoted = await network.started
+    XCTAssertEqual(promoted,2)
+    await request(false,1)
+    let restored = await network.started
+    XCTAssertEqual(restored,3)
+  }
+
+  func testCoverKeyRejectsForeignAddressesEvenOnDiskHit() throws {
+    let path = "/fixture.jpg"
+    for host in ["p1.music.126.net","p2.music.126.net"] {
+      XCTAssertEqual(OnlineCatalog.coverPath(try XCTUnwrap(URL(string:"https://"+host+path))),path)
+    }
+    for host in ["example.org","p1.music.126.net.example.org","name@p1.music.126.net","y.gtimg.cn:8000"] {
+      XCTAssertNil(OnlineCatalog.coverPath(try XCTUnwrap(URL(string:"https://"+host+path))))
+    }
+  }
+
+  func testCoverPreviewReadsOnlySavedThumbnail() async throws {
+    let path = "/test-" + UUID().uuidString
+    let url = try XCTUnwrap(URL(string:"https://p1.music.126.net"+path))
+    let filename = try XCTUnwrap((path+"@160").addingPercentEncoding(withAllowedCharacters:.alphanumerics))
+    let file = OnlineCatalog.coverFolder.appendingPathComponent(filename+".img")
+    try FileManager.default.createDirectory(at:OnlineCatalog.coverFolder,withIntermediateDirectories:true)
+    defer { try? FileManager.default.removeItem(at:file) }
+    let before = await OnlineCatalog.cachedPreview(url)
+    XCTAssertNil(before)
+    let bytes = UIGraphicsImageRenderer(size:CGSize(width:24,height:24)).pngData { context in
+      UIColor.blue.setFill()
+      context.fill(CGRect(x:0,y:0,width:24,height:24))
+    }
+    try bytes.write(to:file)
+    let hit = await OnlineCatalog.cachedPreview(url)
+    XCTAssertNotNil(hit)
+  }
+
+  func testVisibleArtworkReconnectOnlyOnNewOnlinePath() {
+    let monitor = NetworkMonitor(monitoring:false)
+    monitor.update(.wifi)
+    monitor.update(.wifi,expensive:true)
+    monitor.update(.offline)
+    XCTAssertEqual(monitor.recovery,0)
+    monitor.update(.wifi)
+    monitor.update(.wifi)
+    XCTAssertEqual(monitor.recovery,1)
+    monitor.update(.cellular)
+    XCTAssertEqual(monitor.recovery,2)
   }
 }

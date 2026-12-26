@@ -1015,3 +1015,36 @@ extension RoundLiveTests {
     }
   }
 }
+
+extension RoundLiveTests {
+  func testDualArtistAlbumMetadata() async throws {
+    let net = CloudService()
+    let qq = QQCatalog()
+    let singer = QQPage.Item.artist("000hNnWC3kko2c","蔡健雅")
+    let match = try await ArtistCatalog.cloudArtist(singer,service:net)
+    let artist = try XCTUnwrap(match)
+    let hot = try await net.artistInfo(artist.id).hot
+    let albums = CloudService.albums(from:hot)
+    let b = try await qq.detailPage(singer.id,tab:.albums,offset:0)
+    let merged = ArtistCatalog.releases(albums,b.items)
+    print("FUSION partial releases",albums.count,b.items.count,merged.count,b.items.first?.subtitle ?? "-")
+    XCTAssertFalse(albums.isEmpty)
+    XCTAssertFalse(b.items.isEmpty)
+    XCTAssertEqual(merged.compactMap(\.qq).count,b.items.count)
+    XCTAssertEqual(merged.compactMap(\.cloud).count,albums.count)
+  }
+
+  func testDualAlbumRecordings() async throws {
+    let net = CloudService()
+    let qq = QQCatalog()
+    let disc = try await qq.detailPage(.album("002dOge41xlS8x"),tab:.hot,offset:0)
+    let cloud = try await AlbumFusion.cloudTracks("若你碰到他",tracks:disc.tracks,service:net)
+    print("FUSION tracks",cloud.count,cloud.map(\.title))
+    XCTAssertTrue(cloud.contains { $0.title == "红色高跟鞋" })
+    let id = try XCTUnwrap(cloud.first?.albumID)
+    let original = try await net.albumInfo(id)
+    let qqTracks = try await AlbumFusion.qqTracks(original,known:nil)
+    print("FUSION reverse",qqTracks.count)
+    XCTAssertTrue(qqTracks.contains { $0.title == "红色高跟鞋" })
+  }
+}

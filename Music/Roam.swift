@@ -576,7 +576,7 @@ struct RoamView: View {
       Button(channel < 3 ? "不感兴趣" : "本次跳过", systemImage: "hand.thumbsdown") { hide(song) }
         .disabled(deck.count < 2)
       Spacer()
-      Button("喜欢", systemImage: liked ? "heart.fill" : "heart") { player.like(song) }
+      FavoriteControl(song:song,label:"喜欢",icon:liked ? "heart.fill" : "heart")
         .accessibilityValue(liked ? "已喜欢" : "未喜欢").symbolEffect(.bounce, value: liked)
         .foregroundStyle(liked ? Color.pink : .white)
       Spacer()

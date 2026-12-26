@@ -344,7 +344,35 @@ private struct LibraryEditor: View {
 enum LibrarySongs {
   @MainActor static func favorites(_ cloud:[Song], _ qq:[Song], source:MusicPlatform?, query:String) -> [Song] {
     let songs = source == .qq ? qq : source == .cloud ? cloud : Player.interleave(cloud,qq)
-    return match(songs,query:query)
+    let filtered = match(songs,query:query)
+    return source == nil ? mergedRecordings(filtered) : filtered
+  }
+
+  /// Keep the first occurrence and retain its other source for playback recovery.
+  static func mergedRecordings(_ songs:[Song], preferPlayable:Bool = true) -> [Song] {
+    let available = Set(songs.map(\.id))
+    var seen = Set<Int>()
+    var result = [Song]()
+    for var song in songs where seen.insert(song.id).inserted {
+      if var other = song.recordingPeer, available.contains(other.id) {
+        seen.insert(other.id)
+        if preferPlayable && song.remote?.unplayable != nil && other.remote?.unplayable == nil {
+          swap(&song,&other)
+        }
+        song.alternateID = other.id
+      }
+      result.append(song)
+    }
+    return result
+  }
+
+  static func playlistTracks(_ songs:[Song], for platform:MusicPlatform) -> [Song] {
+    var seen = Set<Int>()
+    return songs.compactMap { song in
+      guard let match = song.platform == platform ? song : song.recordingPeer,
+            match.platform == platform, seen.insert(match.id).inserted else { return nil }
+      return match
+    }
   }
 
   static func match(_ songs: [Song], query: String) -> [Song] {
@@ -367,7 +395,7 @@ private struct LibrarySearchResults: View {
   @Environment(CloudConnection.self) private var cloud
   var body: some View {
     let key = query.trimmingCharacters(in: .whitespaces)
-    let songs = LibrarySongs.match(player.likedSongs + player.activity.recent + downloaded + indexed + player.qqLibrary.indexSongs, query: key)
+    let songs = LibrarySongs.mergedRecordings(LibrarySongs.match(player.likedSongs + player.activity.recent + downloaded + indexed + player.qqLibrary.indexSongs, query: key))
     let lists = cloud.lists.filter { $0.name.localizedCaseInsensitiveContains(key) }
     let albums = cloud.collections.albums.filter { $0.name.localizedCaseInsensitiveContains(key) || $0.by.localizedCaseInsensitiveContains(key) }
     let artists = cloud.collections.artists.filter { $0.name.localizedCaseInsensitiveContains(key) }

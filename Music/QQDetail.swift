@@ -163,23 +163,24 @@ extension QQCatalog {
 private struct QQDetailView: View {
   let item: QQPage.Item
   @Environment(Player.self) private var player
-  @Environment(MusicAccounts.self) private var accounts
+  @State private var artist: CloudArtist?
+  @State private var extra = [MusicTrack]()
+  @State private var netSongs = Pager<MusicTrack>()
+  @State private var netFailed = false
+  @State private var netLoading = false
   @State private var info: QQProfileInfo?
   @State private var infoFailed = false
   @State private var infoRetry = 0
   @State private var expanded = false
   @State private var tab = QQDetailTab.hot
   @State private var songs = [Song]()
-  @State private var albums = [QQPage.Item]()
   @State private var next: Int?
   @State private var loading = true
   @State private var failed = false
   @State private var retry = 0
   @State private var finishedRequest: String?
   private var request: String { "\(tab.rawValue)-\(retry)" }
-  @State private var login = false
   private var isAlbum: Bool { if case .album = item.id { return true }; return false }
-  private var guest: Bool { accounts.verified[.qq] == nil }
 
   var body: some View {
     ScrollView {
@@ -190,40 +191,74 @@ private struct QQDetailView: View {
             ForEach(QQDetailTab.allCases,id:\.self) { Text($0.rawValue).tag($0) }
           }.pickerStyle(.segmented).accessibilityIdentifier("qqArtistTabs")
         }
-        if !albums.isEmpty {
-          LazyVGrid(columns:[GridItem(.adaptive(minimum:140),spacing:16,alignment:.top)],spacing:20) {
-            ForEach(albums) { album in QQItemLink(item:album,width:140) }
+        if tab == .albums {
+          ArtistAlbums(artistID:artist?.id,known:[],counterpart:item.id,preferQQ:true)
+        } else {
+          let primary = songs.compactMap(\.remote)
+          if isAlbum && !primary.isEmpty {
+            UnifiedSongs(tracks:primary + extra,term:nil,hqOnly:false,commit:{},source:.constant(nil),albumOrder:primary)
+          } else if !isAlbum && (!primary.isEmpty || !netSongs.items.isEmpty) {
+            ArtistSongs(cloud:netSongs.items,extra:primary)
+          }
+          if loading || netLoading {
+            if songs.isEmpty && netSongs.items.isEmpty { CatalogLoading(title:"正在读取歌曲") }
+            else { ProgressView().frame(maxWidth:.infinity,minHeight:44) }
+          } else if failed || netFailed {
+            RetryBanner(message:"部分歌曲未加载") { retry += 1 }
+          } else if next != nil || (!isAlbum && artist != nil && netSongs.more) {
+            Button("加载更多") { retry += 1 }.frame(maxWidth:.infinity,minHeight:44)
+          } else if songs.isEmpty && netSongs.items.isEmpty {
+            ContentUnavailableView("暂无歌曲",systemImage:"music.note")
           }
         }
-        if !songs.isEmpty {
-          if !guest {
-            PlayAllBar(songs:songs,playTitle:next == nil ? "播放全部" : "播放已加载",orderedAlbum:isAlbum)
-          }
-          let multi = isAlbum && Set(songs.map { AlbumDisc.key($0.remote?.disc) }).count > 1
-          ForEach(Array(songs.enumerated()),id:\.element.id) { index,song in
-            let disc = AlbumDisc.key(song.remote?.disc)
-            if multi && (index == 0 || AlbumDisc.key(songs[index-1].remote?.disc) != disc) {
-              Text("第 " + disc + " 碟").font(.headline)
-            }
-            SongRow(song:song,queue:songs,trackIndex:isAlbum ? (song.remote?.trackNumber ?? index+1) : index+1,loginAction:guest ? { login = true } : nil)
-          }
-        }
-        if loading { ProgressView().frame(maxWidth:.infinity,minHeight:60) }
-        else if failed { Button("作品加载失败，轻点重试") { retry += 1 } }
-        else if next != nil { Button("加载更多") { retry += 1 }.frame(maxWidth:.infinity,minHeight:44) }
-        else if songs.isEmpty && albums.isEmpty { ContentUnavailableView("暂无作品",systemImage:"music.note") }
       }.padding(20)
     }
     .navigationTitle(isAlbum ? "专辑" : "艺人").navigationBarTitleDisplayMode(.inline)
     .environment(\.queueSource,item.name)
-    .sheet(isPresented:$login) { QQAccountSheet() }
+    .task(id:item.id) {
+      guard !isAlbum else { return }
+      let match = try? await ArtistCatalog.cloudArtist(item,service:player.cloud.service)
+      if !Task.isCancelled { artist = match }
+    }
+    .task(id:isAlbum ? songs.first?.id : nil) {
+      guard isAlbum, !songs.isEmpty else { return }
+      let matches = try? await AlbumFusion.cloudTracks(item.name,tracks:songs.compactMap(\.remote),service:player.cloud.service)
+      if !Task.isCancelled { extra = matches ?? [] }
+    }
     .task(id:infoRetry) {
       infoFailed = false
       do { info = try await QQCatalog().profileInfo(item.id) }
       catch { if !Task.isCancelled { infoFailed = true } }
     }
-    .onChange(of:tab) { finishedRequest = nil; songs = []; albums = []; next = nil; failed = false; loading = true }
-    .task(id:request) { if finishedRequest != request { await load() } }
+    .onChange(of:tab) {
+      finishedRequest = nil
+      songs = []
+      next = nil
+      failed = false
+      loading = true
+      netSongs = Pager()
+      netLoading = false
+      netFailed = false
+    }
+    .task(id:request) {
+      guard tab != .albums, finishedRequest != request, next != nil || songs.isEmpty || failed else { return }
+      await load()
+    }
+    .task(id:request + "-\(artist?.id ?? 0)") {
+      guard let artist, tab != .albums, netSongs.more else { return }
+      let selected = tab
+      netLoading = true
+      do {
+        let page = try await player.cloud.service.artistSongs(artist.id,newest:selected == .latest,offset:netSongs.cursor)
+        guard !Task.isCancelled, selected == tab else { return }
+        netSongs.absorb(page.songs,serverHasMore:page.more)
+        netFailed = false
+      } catch {
+        guard !Task.isCancelled, selected == tab else { return }
+        netFailed = true
+      }
+      netLoading = false
+    }
   }
 
   private var header: some View {
@@ -232,6 +267,7 @@ private struct QQDetailView: View {
         .clipShape(.rect(cornerRadius:isAlbum ? 26 : 68))
         .shadow(color:.black.opacity(0.14),radius:12,y:6)
       Text(item.name).font(.title2.bold()).multilineTextAlignment(.center).textSelection(.enabled)
+      if !isAlbum { ArtistFollowButton(artist:artist,singer:item) }
       if let info {
         ForEach(info.artists) { artist in
           NavigationLink { QQDestination(item:artist) } label: {
@@ -271,13 +307,10 @@ private struct QQDetailView: View {
       let page = try await QQCatalog().detailPage(item.id,tab:selected,offset:offset)
       guard selected == tab, !Task.isCancelled else { return }
       let known = Set(songs.map(\.id))
-      let ids = Set(albums.map(\.id))
       let more = OnlineCatalog.shared.songs(for:page.tracks).filter { !known.contains($0.id) }
-      let releases = page.items.filter { !ids.contains($0.id) }
-      if page.next != nil && more.isEmpty && releases.isEmpty { throw QQCatalog.Failure.malformed }
+      if page.next != nil && more.isEmpty { throw QQCatalog.Failure.malformed }
       finishedRequest = request
       songs += more
-      albums += releases
       next = page.next
       if isAlbum, next == nil, player.qqLibrary.indexSources.contains(where:{ $0.id == item.id }) {
         player.qqLibrary.indexed[item.id] = songs
@@ -393,6 +426,7 @@ private struct QQPlaylistView: View {
   @State private var error: String?
   @State private var notice: String?
   @State private var confirm = false
+  @State private var adding = false
   @State private var removal: Song?
   @State private var request = UUID()
   @State private var owner: String?
@@ -416,7 +450,8 @@ private struct QQPlaylistView: View {
           if !songs.isEmpty {
             if user != nil {
               PlayAllBar(songs:songs,playTitle:next == nil ? "播放全部" : "播放已加载")
-              Menu("队列与下载",systemImage:"ellipsis.circle") {
+              Menu("歌曲操作",systemImage:"ellipsis.circle") {
+                Button(next == nil ? "添加到歌单" : "添加已加载的歌曲到歌单") { adding = true }
                 Button("加入队列") { player.enqueue(songs) }
                 DownloadMenuItem(songs:songs)
               }
@@ -433,10 +468,11 @@ private struct QQPlaylistView: View {
               }
             }
           }
-          if loading { ProgressView().frame(maxWidth:.infinity) }
-          else if let error {
-            Text(error).foregroundStyle(.secondary)
-            Button("重试") { Task { await load(offset:next ?? 0) } }
+          if loading {
+            if songs.isEmpty { CatalogLoading(title:"正在读取歌单") }
+            else { ProgressView().frame(maxWidth:.infinity,minHeight:44) }
+          } else if let error {
+            RetryBanner(message:error) { await load(offset:next ?? 0) }
           } else if let next {
             HStack {
               Button("加载更多") { Task { await load(offset:next) } }
@@ -449,7 +485,8 @@ private struct QQPlaylistView: View {
     }.navigationTitle("歌单").navigationBarTitleDisplayMode(.inline)
       .environment(\.queueSource,name)
       .sheet(isPresented:$login) { QQAccountSheet() }
-      .confirmationDialog("从歌单移除《" + (removal?.title ?? "") + "》？",isPresented:Binding(
+      .sheet(isPresented:$adding) { NavigationStack { AddToPlaylist(songs:songs) } }
+    .confirmationDialog("从歌单移除《" + (removal?.title ?? "") + "》？",isPresented:Binding(
         get:{ removal != nil },set:{ if !$0 { removal = nil } }),titleVisibility:.visible,presenting:removal) { song in
           Button("从歌单移除",role:.destructive) {
             let state = player.qqLibrary

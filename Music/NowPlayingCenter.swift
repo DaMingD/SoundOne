@@ -106,12 +106,16 @@ import os
       if player.current.id != id { return .commandFailed }
     case .like(let desired):
       guard player.current.id == id else { return .commandFailed }
-      if player.current.platform == .qq {
-        guard player.musicAccounts?.qqSession != nil, player.current.remote != nil else { return .commandFailed }
-        if player.favorite != desired { player.like() }
+      let sources = player.likedSources(player.current)
+      if desired == !sources.isEmpty { return .success }
+      guard sources.count < 2 else { return .commandFailed }
+      let target = sources.first ?? player.current
+      if target.platform == .qq {
+        guard player.musicAccounts?.qqSession != nil, target.remote != nil else { return .commandFailed }
+        player.like()
         return .success
       }
-      if player.favorite != desired { player.like() }
+      player.like()
       guard player.favorite == desired else { return .commandFailed }
     case .repeatMode(let type):
       guard !player.roaming else { return .commandFailed }
